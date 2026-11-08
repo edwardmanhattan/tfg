@@ -11,7 +11,11 @@ it unreadable."
 
 ## Status
 
-Accepted.
+Accepted. **Amended by [ADR-0028](0028-the-comms-surface-reads-the-chain.md)**: the
+surface is now a mail window (a mailbox beside a sheet), the message is drawn as the paper
+form, and the composer's audience comes from the server's chain read rather than from the
+roster. The live path, the merge by id, the marking inks, the tab strip and the island rule
+all stand.
 
 ## Context
 

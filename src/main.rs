@@ -577,6 +577,14 @@ fn main() {
         mpsc::channel::<Result<tfg::backend::GameClock, tfg::shell_gpui::ClockError>>();
     let (embarked_tx, embarked_rx) =
         mpsc::channel::<Result<(i64, Vec<tfg::backend::EmbarkedUnit>), String>>();
+    // THE COMMAND CHAIN, as the server resolves it: where a telegram would
+    // come from and who it may reach. Keyed by the node it was asked with, so
+    // an answer that overtakes a newer choice is dropped rather than installed
+    // as the wrong origin.
+    let (addressing_tx, addressing_rx) = mpsc::channel::<(
+        Option<i64>,
+        Result<tfg::backend::MsgAddressing, String>,
+    )>();
     // What the FLEET REGISTER says one hull carries. The same answer shape as
     // the exercised read, and a different route: `/units/{id}/embarkations`
     // rather than `/games/{gid}/units/{id}/embarkations`. It is what a
@@ -2261,6 +2269,46 @@ fn main() {
                             return;
                         }
                     }
+                    tfg::shell_gpui::ToBinary::ReadAddressing { node } => {
+                        // THE COMPOSER'S SPINE: where this seat's telegram
+                        // would come from, which posts it may reach, what the
+                        // chain obliges it to copy, and which posts it cannot
+                        // reach with the sentence to act on. The node rides
+                        // back with the answer for the same reason the host
+                        // does on the embarked read: answers can overtake
+                        // choices, and one node's reach read as another's is
+                        // the misfile to avoid.
+                        let outcome = if token2.is_empty() {
+                            Err("signed out \u{2014} sign in to read the chain".to_string())
+                        } else {
+                            match tfg::backend::MinosMaster::new(&host2) {
+                                Ok(master) => match master.messages_addressing(
+                                    &token2,
+                                    game_id,
+                                    node,
+                                ) {
+                                    Ok(address) => {
+                                        eprintln!(
+                                            "addressing: {} reachable, {} blocked, from {}",
+                                            address.addressees.len(),
+                                            address.blocked.len(),
+                                            address
+                                                .origin
+                                                .as_ref()
+                                                .map(|p| p.name.as_str())
+                                                .unwrap_or("nowhere")
+                                        );
+                                        Ok(address)
+                                    }
+                                    Err(e) => Err(format!("the chain could not be read: {e}")),
+                                },
+                                Err(e) => Err(format!("could not reach the server: {e}")),
+                            }
+                        };
+                        if addressing_tx.send((node, outcome)).is_err() {
+                            return;
+                        }
+                    }
                     tfg::shell_gpui::ToBinary::ReadRunsExercise { game } => {
                         // WHICH ROLE MAY MOVE THE EXERCISE. A game's roles are
                         // its own copies (ids do not overlap with the
@@ -2887,11 +2935,15 @@ fn main() {
                                 hierarchy_node: draft.hierarchy_node,
                                 reply_to: draft.reply_to,
                                 degree: draft.degree,
-                                callsign: String::new(),
-                                sending_note: String::new(),
-                                group_name: String::new(),
-                                per: String::new(),
-                                registration_number: String::new(),
+                                // THE FORM'S OWN BOXES, as the operator typed
+                                // them. They were hard-coded empty here, which
+                                // made a message sent from this console the one
+                                // record in the exercise with no number on it.
+                                callsign: draft.callsign.trim().to_string(),
+                                sending_note: draft.sending_note.trim().to_string(),
+                                group_name: draft.group_name.trim().to_string(),
+                                per: draft.per.trim().to_string(),
+                                registration_number: draft.registration_number.trim().to_string(),
                             };
                             match master.send_message(&token2, game_id, &wire) {
                                 Ok(m) => {
@@ -3227,6 +3279,8 @@ fn main() {
         std::boxed::Box::new(move || clock_rx.try_recv().ok());
     let embarked_feed: tfg::shell_gpui::EmbarkedFeed =
         std::boxed::Box::new(move || embarked_rx.try_recv().ok());
+    let addressing_feed: tfg::shell_gpui::AddressingFeed =
+        std::boxed::Box::new(move || addressing_rx.try_recv().ok());
     let register_carries_feed: tfg::shell_gpui::RegisterCarriesFeed =
         std::boxed::Box::new(move || register_carries_rx.try_recv().ok());
     let runs_exercise_feed: tfg::shell_gpui::RunsExerciseFeed =
@@ -3520,20 +3574,35 @@ fn main() {
                             class_code: m.class_code.clone(),
                             class_label: m.class_label.clone(),
                             sender: m.sender.clone(),
+                            // THE EVENT'S OWN LIMITS. A publication carries
+                            // no assumed-role id, no author name and no
+                            // form boxes; `partial` says so, and the memo
+                            // re-reads the message before it claims a
+                            // header it does not have.
+                            assumed_role: None,
                             // An event NEVER carries the real author when
                             // an identity was assumed -- not even for the
                             // Game Master -- so the console shows the
                             // assumed identity alone there, by
                             // construction.
                             author_id: m.author_id,
+                            author_name: None,
                             assumed: m.author_id.is_none(),
                             broadcast: m.broadcast,
                             content: m.content.clone(),
+                            callsign: m.callsign.clone(),
+                            sending_note: String::new(),
+                            group_name: String::new(),
+                            per: String::new(),
+                            registration_number: String::new(),
                             at: m.created_at.clone(),
+                            assumed_at: m.assumed_at.clone(),
+                            sender_deleted_at: None,
                             degree: m.degree_name.clone(),
                             reply_to: m.reply_to,
                             to_me,
                             read_at,
+                            partial: true,
                             recipients: m
                                 .recipients
                                 .iter()
@@ -3542,6 +3611,7 @@ fn main() {
                                     kind: String::new(),
                                     name: String::new(),
                                     read_at: None,
+                                    deleted: false,
                                 })
                                 .collect(),
                         };
@@ -3676,6 +3746,7 @@ fn main() {
         review_write_feed,
         clock_feed,
         embarked_feed,
+        addressing_feed,
         register_carries_feed,
         runs_exercise_feed,
         embark_write_feed,
@@ -4309,11 +4380,20 @@ fn project_message(
     me: i64,
     parts: &[tfg::backend::Participant],
 ) -> tfg::shell_gpui::MessageView {
+    // WHAT THE NET CALLS THEM: the call sign when the roster has one, the
+    // account name when it does not. A recipient row is read on a radio net,
+    // not in a user list.
     let name_of = |user_id: i64| {
         parts
             .iter()
             .find(|p| p.user_id == user_id)
-            .map(|p| p.user_name.clone())
+            .map(|p| {
+                if p.call_sign.is_empty() {
+                    p.user_name.clone()
+                } else {
+                    p.call_sign.clone()
+                }
+            })
             .unwrap_or_default()
     };
     let mine = m.recipients.iter().find(|r| r.user_id == me);
@@ -4323,15 +4403,35 @@ fn project_message(
         class_code: m.class_code.clone(),
         class_label: m.class_label.clone(),
         sender: m.sender.clone(),
+        // THE TWO IDENTITIES, KEPT APART. `sender` is what a row draws (the
+        // assumed role where one was claimed, else the author); the memo's
+        // FROM row has to say which is which, and the server omits the
+        // author where the caller may not see them rather than blanking it.
+        assumed_role: m
+            .assumed_role_id
+            .is_some()
+            .then(|| m.sender.clone()),
         author_id: m.author_id,
+        author_name: m.author_name.clone(),
         assumed: m.assumed_role_id.is_some(),
         broadcast: m.broadcast,
         content: m.content.clone(),
+        // THE FORM'S OWN BOXES. The server stores and returns them; a
+        // client that drops them draws a message the sender did not write.
+        callsign: m.callsign.clone(),
+        sending_note: m.sending_note.clone(),
+        group_name: m.group_name.clone(),
+        per: m.per.clone(),
+        registration_number: m.registration_number.clone(),
         at: m.created_at.clone(),
+        assumed_at: m.assumed_at.clone(),
+        sender_deleted_at: m.sender_deleted_at.clone(),
         degree: m.degree_name.clone(),
         reply_to: m.reply_to,
         to_me: mine.is_some(),
         read_at: mine.and_then(|r| r.read_at.clone()),
+        // A READ, not a socket event: the whole shape is here.
+        partial: false,
         recipients: m
             .recipients
             .iter()
@@ -4340,6 +4440,7 @@ fn project_message(
                 kind: r.kind.clone(),
                 name: name_of(r.user_id),
                 read_at: r.read_at.clone(),
+                deleted: r.deleted,
             })
             .collect(),
     }
@@ -4894,11 +4995,28 @@ fn fetch_session(
         .iter()
         .map(|p| tfg::shell_gpui::AudienceSeat {
             user_id: p.user_id,
-            name: p.user_name.clone(),
+            name: if p.call_sign.is_empty() {
+                p.user_name.clone()
+            } else {
+                p.call_sign.clone()
+            },
             role: p.role_name.clone(),
             judge: p.judge,
         })
         .collect();
+    // WHETHER THIS SEAT RUNS THE EXERCISE, by the server's own matrix.
+    //
+    // The comms surface needs the server's staff rule, not the roster's
+    // `is_judge_side` flag: Minos seeds the Game Master with
+    // `is_judge_side: false` and makes it staff through the transition
+    // grant, so the flag alone hides ADMIN and the persona picker from the
+    // one seat that must send them. `None` is "not knowable" (the matrix is
+    // the administrator's read) and the shell falls back to its role-name
+    // reading rather than treating it as a denial.
+    let runs_exercise = parts
+        .iter()
+        .find(|p| p.user_id == me)
+        .and_then(|p| role_runs_the_exercise(host, token, p.role_id));
     // The step, and the caller's OWN commands for it. ONE READ SERVES BOTH:
     // `current-step` is the participant's half of the plan — the book is the
     // Game Master's — and its sub-steps are the commands the server resolved
@@ -4948,6 +5066,7 @@ fn fetch_session(
         msg_degrees,
         msg_roles,
         msg_audience,
+        runs_exercise,
         step,
         step_orders,
         people: Vec::new(),
@@ -5652,6 +5771,19 @@ fn may_run_the_exercise(
     let (me, _name) = master.me(token).ok()?;
     let parts = master.game_participants(token, game_id).ok()?;
     let role_id = parts.iter().find(|p| p.user_id == me)?.role_id;
+    role_runs_the_exercise(host, token, role_id)
+}
+
+/// One role's grants, asked with the role id a caller already holds.
+///
+/// Split from [`may_run_the_exercise`] because the SESSION read already has
+/// the caller's participant row in hand and must not pay for a second roster
+/// read to answer a question about it.
+///
+/// `None` is "not knowable", never "no": the permission matrix is the
+/// administrator's read, and the grep the session read calls this from must
+/// not turn a refused read into a denied grant.
+fn role_runs_the_exercise(host: &str, token: &str, role_id: i64) -> Option<bool> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .build()

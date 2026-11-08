@@ -2592,6 +2592,86 @@ impl MinosMaster {
     }
 
     /// Identities staff may send as (#99): per-game scenario roles.
+    /// WHERE A TELEGRAM WOULD COME FROM, AND WHO IT MAY GO TO.
+    ///
+    /// One route, and the only honest source for the composer's audience: the
+    /// roster does not say who holds a command post, and a picker built from
+    /// it offers recipients the send refuses. `node` is the task-organisation
+    /// node a scenario role speaks FROM — mandatory for staff (the server
+    /// reads a staff call as a persona) and refused for a commander, who
+    /// speaks from the post they hold.
+    ///
+    /// Read-only and execution-only: outside execution the server answers 409
+    /// with a sentence, which is the answer the surface shows.
+    pub fn messages_addressing(
+        &self,
+        token: &str,
+        game_id: i64,
+        node: Option<i64>,
+    ) -> Result<MsgAddressing, BackendError> {
+        let path = match node {
+            Some(id) => {
+                format!("/games/{game_id}/messages/addressing?id_hierarchy_node={id}")
+            }
+            None => format!("/games/{game_id}/messages/addressing"),
+        };
+        let data = self.get(token, &path)?;
+        Ok(Self::parse_addressing(&data))
+    }
+
+    /// Parse the addressing answer. Every field is read through `get`/`as_*`
+    /// with a default, because a server answer is data and data that does not
+    /// fit the shape is missing, never fatal (ADR-0022's crash).
+    fn parse_addressing(v: &serde_json::Value) -> MsgAddressing {
+        MsgAddressing {
+            origin: Self::addressing_post(&v["origin"]),
+            addressees: v["addressees"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Self::addressing_person)
+                .collect(),
+            blocked: v["blocked"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|b| MsgBlockedPost {
+                    post: Self::addressing_post(&b["post"]),
+                    reason: b["reason"].as_str().unwrap_or("").to_string(),
+                    detail: b["detail"].as_str().unwrap_or("").to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn addressing_post(v: &serde_json::Value) -> Option<MsgPost> {
+        if !v.is_object() {
+            return None;
+        }
+        Some(MsgPost {
+            kind: v["kind"].as_str().unwrap_or("").to_string(),
+            id: v["id"].as_i64()?,
+            name: v["name"].as_str().unwrap_or("").to_string(),
+        })
+    }
+
+    fn addressing_person(v: &serde_json::Value) -> Option<MsgAddressee> {
+        Some(MsgAddressee {
+            user_id: v["id_user"].as_i64()?,
+            call_sign: v["call_sign"].as_str().unwrap_or("").to_string(),
+            post: Self::addressing_post(&v["post"]),
+            required_cc: v["required_cc"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Self::addressing_person)
+                .collect(),
+        })
+    }
+
     pub fn scenario_roles(
         &self,
         token: &str,
@@ -4702,6 +4782,72 @@ pub struct MsgDegree {
 pub struct ScenarioRole {
     pub id: i64,
     pub name: String,
+}
+
+/// One command post: a task-organisation node, or a hull placed at one.
+///
+/// **The kind is not decoration.** Nodes and hulls number from 1
+/// independently, so `node 12` and `hull 12` are different posts and an id
+/// alone names neither. The server publishes the pair for exactly that
+/// reason (`internal/dto/game_addressing.go`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MsgPost {
+    /// `node` or `hull`.
+    pub kind: String,
+    pub id: i64,
+    pub name: String,
+}
+
+/// One person a message may be addressed to, with the posts the chain
+/// obliges the sender to copy.
+///
+/// `required_cc` is empty for somebody adjacent to the sender, and absent on
+/// a co-addressee — the same shape carries both, which is the server's own
+/// decision (`GameAddressee`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MsgAddressee {
+    pub user_id: i64,
+    /// What the net calls them in THIS exercise. The identity a picker
+    /// shows: two people may share a name, and only one answers to it.
+    pub call_sign: String,
+    /// The post they hold. A person without one can be reached by no
+    /// Telegram at all — the server refuses the send in as many words —
+    /// so an absent post is a reason not to offer them.
+    pub post: Option<MsgPost>,
+    /// The posts between the sender's origin and this person, outermost of
+    /// each leg first. Their commanders are the CCs the send must carry.
+    pub required_cc: Vec<MsgAddressee>,
+}
+
+/// One post the chain cannot reach, and why.
+///
+/// Returned rather than dropped, because a recipient who is simply absent
+/// from a picker is indistinguishable from one who does not exist, and the
+/// reason always names the thing to fix.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MsgBlockedPost {
+    pub post: Option<MsgPost>,
+    /// `uncommanded`, `detached`, `no-common-ancestor`, `unknown-post`.
+    pub reason: String,
+    /// The same fact as a sentence, because a client that only has the code
+    /// still has to be able to tell somebody what to do about it.
+    pub detail: String,
+}
+
+/// Where a caller's Telegram would come from, and who it may go to: the
+/// answer to `GET /games/{id}/messages/addressing`.
+///
+/// **One read, shared with the send on the server** — the picker and the
+/// refusal walk the same traversal, so a picker cannot offer somebody the
+/// send then refuses. The console therefore builds its audience from THIS
+/// and never from the roster.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MsgAddressing {
+    /// The post the message speaks from. `None` only when the read was
+    /// refused, and a refusal carries its sentence elsewhere.
+    pub origin: Option<MsgPost>,
+    pub addressees: Vec<MsgAddressee>,
+    pub blocked: Vec<MsgBlockedPost>,
 }
 
 /// One game-scoped seating role: the id the roster writes validate
@@ -7242,5 +7388,89 @@ mod hierarchy_write_tests {
             .expect("the patch answers the detail");
         assert_eq!(detail.name, "Renamed");
         assert_eq!(detail.pace, Some(GamePace::Fast));
+    }
+}
+
+#[cfg(test)]
+mod addressing_tests {
+    use super::{MinosMaster, MsgAddressee};
+
+    /// The answer as the server publishes it: where a telegram comes from, a
+    /// reachable post with the CCs its chain obliges, and a post it cannot
+    /// reach with the sentence to act on. Every field is read; nothing is
+    /// dropped.
+    #[test]
+    fn the_addressing_answer_carries_origin_chain_and_breaks() {
+        let v = serde_json::json!({
+            "origin": { "kind": "hull", "id": 6, "name": "KRI Alpha" },
+            "addressees": [{
+                "id_user": 21,
+                "call_sign": "BRAVO-1",
+                "post": { "kind": "node", "id": 3, "name": "Gugus Tempur" },
+                "required_cc": [{
+                    "id_user": 12,
+                    "call_sign": "OSCAR-9",
+                    "post": { "kind": "node", "id": 2, "name": "Koarmada" }
+                }]
+            }],
+            "blocked": [{
+                "post": { "kind": "node", "id": 4, "name": "Gugus Udara" },
+                "reason": "uncommanded",
+                "detail": "This post has a force under it and nobody appointed to order it."
+            }]
+        });
+        let address = MinosMaster::parse_addressing(&v);
+
+        let origin = address.origin.expect("the origin is the post it speaks from");
+        assert_eq!((origin.kind.as_str(), origin.id), ("hull", 6));
+        assert_eq!(origin.name, "KRI Alpha");
+
+        assert_eq!(address.addressees.len(), 1);
+        let person = &address.addressees[0];
+        assert_eq!(person.user_id, 21);
+        assert_eq!(person.call_sign, "BRAVO-1");
+        assert_eq!(person.post.as_ref().map(|p| p.name.as_str()), Some("Gugus Tempur"));
+
+        // The required CC is the post the chain passes through, and its
+        // commander is who the send must copy.
+        let cc: &MsgAddressee = &person.required_cc[0];
+        assert_eq!(cc.user_id, 12);
+        assert_eq!(cc.call_sign, "OSCAR-9");
+        assert!(cc.required_cc.is_empty(), "a co-addressee obliges no further copy");
+
+        assert_eq!(address.blocked.len(), 1);
+        assert_eq!(address.blocked[0].reason, "uncommanded");
+        assert!(address.blocked[0].detail.starts_with("This post has a force"));
+    }
+
+    /// `blocked` is always an array and `required_cc` may be absent; an
+    /// answer with neither is a reachable list with no copies owed, not a
+    /// failed read.
+    #[test]
+    fn an_answer_without_breaks_or_copies_is_a_direct_chain() {
+        let v = serde_json::json!({
+            "origin": { "kind": "node", "id": 1, "name": "Markas" },
+            "addressees": [{
+                "id_user": 5,
+                "call_sign": "ALPHA-1",
+                "post": { "kind": "node", "id": 2, "name": "Satgas" }
+            }],
+            "blocked": []
+        });
+        let address = MinosMaster::parse_addressing(&v);
+        assert!(address.addressees[0].required_cc.is_empty());
+        assert!(address.blocked.is_empty());
+    }
+
+    /// A refusal answer carries an error envelope rather than this payload,
+    /// so the parse must survive a body that is not the shape at all — the
+    /// ADR-0022 rule that a server answer is data and malformed data is
+    /// missing, never fatal.
+    #[test]
+    fn a_body_that_is_not_the_shape_parses_to_an_empty_answer() {
+        let address = MinosMaster::parse_addressing(&serde_json::json!({ "oops": true }));
+        assert!(address.origin.is_none());
+        assert!(address.addressees.is_empty());
+        assert!(address.blocked.is_empty());
     }
 }

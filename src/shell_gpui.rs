@@ -1021,6 +1021,28 @@ struct IslandDemo {
     /// NEXT pick goes, not what the draft holds.
     msg_audience_target: AudienceTarget,
 
+    /// THE CHAIN, as the server resolves it for the draft's own origin.
+    ///
+    /// Read on demand — the composer opening, a changed node or kind, a
+    /// refusal — and keyed by the node it was asked with, because the node
+    /// CHOOSES the origin and one node's reach is not another's. It lives
+    /// here rather than on the session for the same reason: a session re-read
+    /// must not wipe a picker the operator is standing in.
+    msg_address: MsgAddressState,
+    /// The CCs the OPERATOR picked, as distinct from the copies the chain
+    /// obliges. The draft's `cc` is the union of the two; this half is what a
+    /// changed origin must neither resurrect nor erase.
+    msg_cc_manual: Vec<i64>,
+    /// Which memo the reading pane is showing, by the server's id.
+    /// `None` is the ordinary state before a pick and after a removal.
+    comms_open_id: Option<i64>,
+    /// Whether the reading pane is the DISPATCH FORM rather than a memo.
+    comms_composing: bool,
+    /// The collapsed layout's pane: true when the single pane is the reading
+    /// one rather than the list. Ignored while the window is wide enough for
+    /// both.
+    comms_pane_reading: bool,
+
     /// The execution phase's CREW modal: every player, segmented by role, with
     /// a commander's hulls and task groups beneath them. Opened from the
     /// widget rail, not from the column — in execution the column is gone.
@@ -1498,7 +1520,7 @@ struct IslandDemo {
     /// the `compose_*` plumbing: the scenario composer, the book's step row,
     /// the telegram and the planning card's window.
     compose_focus: usize,
-    compose_handles: [Option<gpui::FocusHandle>; 26],
+    compose_handles: [Option<gpui::FocusHandle>; 31],
     compose_busy: bool,
     compose_status: Status,
     /// JOIN A ROOM: the invitation key an invited player pastes on the
@@ -2199,11 +2221,25 @@ const BOOK_W: f32 = 760.0;
 
 /// The comms island's width.
 ///
-/// **WIDER than the execution rail** (196pt), because the rail is a card
-/// with one value in it and the island carries a strip, a list and a
-/// composer. Narrower than the frame, because the map is still the thing
-/// the operator is reading around it.
-const COMMS_ISLAND_W: f32 = 440.0;
+/// **A MAIL WINDOW, not a column.** It carries a strip, a mailbox and a
+/// despatch sheet side by side, and a 440-point card put the header block of
+/// a formal message into a single 400-point line. 760 is the width the
+/// authoring cards use (`BOOK_W`, `PLAYER_W`, `FLEET_W`), so the console
+/// gains no new family.
+///
+/// Narrower than the frame, and it yields to the window: the island takes
+/// `min(760, viewport - 24)` and folds to one pane below
+/// [`COMMS_WIDE_MIN`].
+const COMMS_ISLAND_W: f32 = 760.0;
+/// The island's floor: below this there is nothing left to fold.
+const COMMS_ISLAND_MIN_W: f32 = 320.0;
+/// The mailbox's fixed column inside the island. A sender, a time and one
+/// elided line fit it; the sheet beside it takes the rest.
+const COMMS_LIST_W: f32 = 252.0;
+/// The width at which two panes are still readable. Below it the island is
+/// the LIST or the SHEET, never both — two 200-point columns are worse than
+/// one that works.
+const COMMS_WIDE_MIN: f32 = 620.0;
 
 /// The comms island's top, where no execution rail stands in the way.
 ///
@@ -2475,6 +2511,27 @@ fn seeded_comms_scope() -> CommsScope {
 /// not know is NO seed, and the controls stay closed.
 fn seeded_comms_dispatch() -> bool {
     std::env::var("TFG_COMMS_DISPATCH").as_deref() == Ok("1")
+}
+
+/// The capture seed's OPEN MEMO, by the server's id.
+///
+/// The surface opens on a memo (the newest, by default), so a capture of a
+/// particular one — a classified telegram, a message sent under an assumed
+/// role — needs a way to name it without a click. A value this build cannot
+/// parse is no seed; the surface then opens on the newest.
+fn seeded_comms_memo() -> Option<i64> {
+    std::env::var("TFG_COMMS_MEMO")
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+}
+
+/// The capture seed's DISPATCH FORM, open on the reading pane.
+///
+/// `TFG_COMMS_COMPOSE=1` puts the composer in the pane, the same
+/// seed-the-state precedent as the other comms seeds.
+fn seeded_comms_compose() -> bool {
+    std::env::var("TFG_COMMS_COMPOSE").as_deref() == Ok("1")
 }
 
 /// One execution widget: the label, the value, the quiet line under it, and
@@ -4481,6 +4538,11 @@ impl IslandDemo {
             comms_latest_ink: None,
             msg_draft: MsgDraftForm::default(),
             msg_audience_target: AudienceTarget::default(),
+            msg_address: MsgAddressState::default(),
+            msg_cc_manual: Vec::new(),
+            comms_open_id: seeded_comms_memo(),
+            comms_composing: seeded_comms_compose(),
+            comms_pane_reading: false,
             // `TFG_CREW_MODAL=1` opens the execution Crew window for a
             // headless capture, the same seed-the-state precedent as
             // `TFG_BOARD`; `=0` closes preparation's card.
@@ -4840,7 +4902,8 @@ impl IslandDemo {
             compose_focus: 0,
             compose_handles: [
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None,
             ],
             compose_busy: false,
             compose_status: Status::empty(),
@@ -18066,12 +18129,19 @@ impl IslandDemo {
     /// - a BROADCAST with a marking other than TERBUKA ("A message with
     ///   no `to` and no `cc` is a broadcast, and only `TERBUKA` may be a
     ///   broadcast");
-    /// - ADMINISTRATIVE mail from a seat that is not on the judge side
-    ///   ("Administrative messages pass between the Judges and the Game
-    ///   Master");
-    /// - a TELEGRAM from the judge side with no assumed role ("A Telegram
-    ///   message from the Game Master or a Judge must be sent AS a
-    ///   scenario role") and, with one, no node to speak from;
+    /// - ADMINISTRATIVE mail from a seat the server does not count as
+    ///   staff ("Administrative messages pass between the Judges and the
+    ///   Game Master") — `is_judge_side || may transition`, never the
+    ///   roster flag alone;
+    /// - a TELEGRAM from staff with no assumed role ("A Telegram message
+    ///   from the Game Master or a Judge must be sent AS a scenario role")
+    ///   and, with one, no node to speak from;
+    /// - a TELEGRAM addressed to a post without the chain resolved, or to a
+    ///   post the chain does not reach — the picker is built from the chain
+    ///   read, so this is the "the read failed" branch rather than the
+    ///   ordinary one;
+    /// - a form box past the length the server accepts (255, 1000, 255,
+    ///   255, 255);
     /// - a reply on a telegram (only administrative mail is a
     ///   conversation).
     fn send_message(&mut self, cx: &mut Context<Self>) -> bool {
@@ -18122,7 +18192,24 @@ impl IslandDemo {
             cx.notify();
             return false;
         }
-        let judge_side = self.own_seat().is_some_and(|s| s.judge);
+        // THE FORM'S OWN LIMITS, in the server's numbers. A box past them is
+        // refused with a 400 naming the field; refusing here names the box.
+        for (label, value, limit) in [
+            ("number", &self.msg_draft.registration_number, 255usize),
+            ("call sign", &self.msg_draft.callsign, 255),
+            ("sending note", &self.msg_draft.sending_note, 1000),
+            ("group", &self.msg_draft.group_name, 255),
+            ("per", &self.msg_draft.per, 255),
+        ] {
+            if value.chars().count() > limit {
+                self.msg_status = Status::bad(format!(
+                    "the {label} holds {limit} characters"
+                ));
+                cx.notify();
+                return false;
+            }
+        }
+        let judge_side = self.comms_is_staff();
         match self.msg_draft.kind {
             CommsKind::Administrative => {
                 if !judge_side {
@@ -18161,6 +18248,20 @@ impl IslandDemo {
                     self.msg_status = Status::bad(
                         "a telegram is a broadcast of orders, not a conversation".to_string(),
                     );
+                    cx.notify();
+                    return false;
+                }
+                // A TELEGRAM'S ADDRESSES COME FROM THE CHAIN. Without the
+                // read there is no way to know whether a post is reachable or
+                // which copies it obliges, and a send made on a guess is the
+                // 400 this read exists to prevent. A broadcast (nobody named)
+                // needs no chain and is still legal.
+                if !self.msg_draft.to.is_empty() && self.msg_address.data.is_none() {
+                    self.msg_status = Status::bad(
+                        "the chain has not been read \u{2014} a telegram is addressed through it"
+                            .to_string(),
+                    );
+                    self.request_addressing(cx);
                     cx.notify();
                     return false;
                 }
@@ -18324,6 +18425,280 @@ impl IslandDemo {
         }
     }
 
+    /// THE SERVER'S STAFF RULE, as one predicate for the whole comms surface.
+    ///
+    /// Minos answers `participantIsStaff = is_judge_side || RunsTheExercise`
+    /// (`internal/services/game_service.go:4261`), and the second half is the
+    /// game role's transition grant — which is why the Game Master, seeded
+    /// with `is_judge_side: false`, IS staff there. Reading the roster's flag
+    /// alone hid ADMIN and the persona picker from the one seat that must use
+    /// them, and then refused its telegram for claiming no identity.
+    ///
+    /// `runs_exercise` is the matrix read (`Some(true)` = may transition).
+    /// `None` is "not knowable" — the matrix is the administrator's read — and
+    /// only then does the shell fall back to its role-name reading, which is
+    /// the same list `scenario_audience` uses to decide who runs the exercise.
+    fn comms_is_staff(&self) -> bool {
+        let Some(seat) = self.own_seat() else {
+            return false;
+        };
+        seat.judge
+            || self.session.runs_exercise == Some(true)
+            || (self.session.runs_exercise.is_none()
+                && self.scenario_audience() == ScenarioAudience::Master)
+    }
+
+    /// The memo the reading pane shows, as a copy: the pane's verbs call back
+    /// into `&mut self`, so a borrow of the session cannot span them.
+    fn comms_open_memo(&self) -> Option<MessageView> {
+        let id = self.comms_open_id?;
+        self.session.messages.iter().find(|m| m.id == id).cloned()
+    }
+
+    /// What the NET calls somebody: the chain's call sign, else the roster's
+    /// name, else the id.
+    ///
+    /// The third fallback is a real state and not a bug: a commander's
+    /// console may read no roster, so a recipient can be a number this seat
+    /// cannot name. A nameless row would be worse — it would look like a
+    /// person with no name rather than a read this seat may not make.
+    fn comms_name_of(&self, user_id: i64) -> String {
+        if let Some(address) = self.msg_address.data.as_ref() {
+            if let Some(person) = address.addressees.iter().find(|a| a.user_id == user_id) {
+                if !person.call_sign.trim().is_empty() {
+                    return person.call_sign.clone();
+                }
+            }
+        }
+        self.session
+            .msg_audience
+            .iter()
+            .find(|s| s.user_id == user_id)
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| format!("user {user_id}"))
+    }
+
+    /// Keep a memo selected: the newest one when nothing is picked, and the
+    /// first VISIBLE one when the strip or the scope has hidden the pick.
+    ///
+    /// A reading pane with nothing in it while the list shows twenty messages
+    /// is a surface that looks broken; the newest is what an operator opening
+    /// comms wants, and it is what the old surface showed.
+    fn ensure_comms_selection(&mut self) {
+        if !self.comms_open {
+            return;
+        }
+        let visible: Vec<i64> = self.comms_visible().iter().map(|m| m.id).collect();
+        let keep = self
+            .comms_open_id
+            .is_some_and(|id| visible.contains(&id));
+        if !keep {
+            self.comms_open_id = visible.first().copied();
+        }
+    }
+
+    /// Open one memo, and complete it if the socket's reduced event is what
+    /// the console holds.
+    fn select_comms_memo(&mut self, message_id: i64, cx: &mut Context<Self>) {
+        self.comms_open_id = Some(message_id);
+        self.comms_composing = false;
+        self.comms_pane_reading = true;
+        let partial = self
+            .session
+            .messages
+            .iter()
+            .find(|m| m.id == message_id)
+            .is_some_and(|m| m.partial);
+        // THE SOCKET EVENT IS NOT THE MESSAGE. A publication carries no
+        // assumed-role id, no author name, no form boxes and no receipts, so a
+        // memo made from one draws a header it does not have. One inbox
+        // re-read completes it; the answer installs whole messages, which is
+        // also what clears `partial`.
+        if partial && !self.msg_busy {
+            self.msg_busy = true;
+            self.msg_status = Status::pending("reading\u{2026}".to_string());
+            let _ = self.order_tx.send(ToBinary::RefreshInbox);
+        }
+        cx.notify();
+    }
+
+    /// Open the DISPATCH FORM in the reading pane.
+    fn open_composer(&mut self, cx: &mut Context<Self>) {
+        self.comms_composing = true;
+        self.comms_pane_reading = true;
+        self.request_addressing(cx);
+        cx.notify();
+    }
+
+    /// Answer one memo: administrative mail only, in the server's own words.
+    ///
+    /// A6: "Only an administrative message can be replied to. A Telegram
+    /// message is a broadcast of orders rather than a conversation." The verb
+    /// is therefore never drawn on a telegram; this is the half that seeds the
+    /// draft when it is.
+    fn open_reply(&mut self, parent: &MessageView, cx: &mut Context<Self>) {
+        if CommsKind::from_wire(&parent.kind) != Some(CommsKind::Administrative) {
+            self.msg_status = Status::bad(
+                "a telegram is a broadcast of orders, not a conversation".to_string(),
+            );
+            cx.notify();
+            return;
+        }
+        self.msg_draft.kind = CommsKind::Administrative;
+        self.msg_draft.reply_to = Some(parent.id);
+        self.msg_draft.assumed_role = None;
+        self.msg_draft.hierarchy_node = None;
+        // The parent's author, when this seat can name them. A message sent
+        // under a role hides its author from everybody, so the draft goes to
+        // nobody and the operator picks — which is the honest state.
+        if let Some(author) = parent.author_id {
+            if author != self.session.me {
+                self.msg_draft.to = vec![author];
+            }
+        }
+        self.msg_address = MsgAddressState::default();
+        self.comms_composing = true;
+        self.comms_pane_reading = true;
+        self.sync_draft_cc();
+        self.request_addressing(cx);
+        cx.notify();
+    }
+
+    /// Ask the server where the draft's message would come from and who it
+    /// may reach.
+    ///
+    /// **Only a telegram walks a chain**, and only a persona names a node — so
+    /// a staff seat that has not picked one has no question to ask yet. The
+    /// answer is keyed by the node for that reason: the node CHOOSES the
+    /// origin.
+    fn request_addressing(&mut self, cx: &mut Context<Self>) {
+        if self.msg_draft.kind != CommsKind::Telegram {
+            self.msg_address = MsgAddressState::default();
+            cx.notify();
+            return;
+        }
+        let node = if self.comms_is_staff() {
+            match self.msg_draft.hierarchy_node {
+                Some(node) => Some(node),
+                // The server refuses a staff telegram without a node, so
+                // there is nothing to read until one is named. The composer
+                // says so; it does not ask a question it knows will be
+                // refused.
+                None => {
+                    self.msg_address = MsgAddressState::default();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if self.msg_address.node == node
+            && (self.msg_address.data.is_some() || self.msg_address.busy)
+        {
+            return;
+        }
+        self.msg_address = MsgAddressState {
+            node,
+            data: None,
+            error: None,
+            busy: true,
+        };
+        let _ = self.order_tx.send(ToBinary::ReadAddressing { node });
+        cx.notify();
+    }
+
+    /// Apply the chain read: the answer is this composer's only when it was
+    /// asked with the node the draft speaks from NOW.
+    fn apply_addressing(
+        &mut self,
+        node: Option<i64>,
+        outcome: Result<crate::backend::MsgAddressing, String>,
+    ) {
+        if node != self.msg_address.node {
+            return; // a stale answer: the operator has moved the origin since
+        }
+        self.msg_address.busy = false;
+        match outcome {
+            Ok(address) => {
+                self.msg_address.data = Some(address);
+                self.msg_address.error = None;
+            }
+            Err(why) => {
+                self.msg_address.data = None;
+                self.msg_address.error = Some(why);
+            }
+        }
+        // The draft may name posts this origin cannot reach: a changed node
+        // changes the force it may address, and a draft that kept the old
+        // names would be a send the server refuses.
+        self.prune_audience();
+    }
+
+    /// Drop every addressee the current chain cannot reach.
+    fn prune_audience(&mut self) {
+        let Some(address) = self.msg_address.data.as_ref() else {
+            return;
+        };
+        let reachable: std::collections::HashSet<i64> =
+            address.addressees.iter().map(|a| a.user_id).collect();
+        self.msg_draft.to.retain(|id| reachable.contains(id));
+        self.sync_draft_cc();
+    }
+
+    /// The posts the chain obliges this draft to copy, in chain order.
+    fn required_cc(&self) -> Vec<i64> {
+        match self.msg_address.data.as_ref() {
+            Some(address) => chain_must_cc(address, &self.msg_draft.to),
+            None => Vec::new(),
+        }
+    }
+
+    /// Re-derive the draft's CC list: the chain's copies first, then the
+    /// operator's own, minus anybody already addressed.
+    ///
+    /// **The draft carries ONE list** because the wire has one, and the
+    /// required copies are not the operator's to remove: a telegram that drops
+    /// one is refused at send. The manual list lives beside it so a chain
+    /// change can put a required seat back without resurrecting one the
+    /// operator deliberately removed.
+    fn sync_draft_cc(&mut self) {
+        let mut cc = self.required_cc();
+        for id in &self.msg_cc_manual {
+            if !cc.contains(id) {
+                cc.push(*id);
+            }
+        }
+        cc.retain(|id| !self.msg_draft.to.contains(id));
+        self.msg_draft.cc = cc;
+    }
+
+    /// Ask the chain read when the DISPATCH FORM is on screen and nothing has
+    /// asked yet.
+    ///
+    /// The composer's own verbs ask (opening it, changing the node, changing
+    /// the kind, REFRESH), but a surface can also be OPENED BY SOMETHING THAT
+    /// IS NOT A VERB — the capture seed above all — and a form whose origin
+    /// says "reading…" forever is a form that never asked. This is the same
+    /// per-frame settlement the chip's ink gets, and it costs one request per
+    /// draft: `request_addressing` leaves the state `busy` or answered, so the
+    /// next frame returns here.
+    fn note_comms_chain(&mut self, cx: &mut Context<Self>) {
+        if !self.comms_open || !self.comms_composing || !self.session.execution {
+            return;
+        }
+        if self.msg_draft.kind != CommsKind::Telegram {
+            return;
+        }
+        if self.msg_address.busy
+            || self.msg_address.data.is_some()
+            || self.msg_address.error.is_some()
+        {
+            return;
+        }
+        self.request_addressing(cx);
+    }
+
     /// The server's read for one step's related list, if the fan-out brought
     /// it. Absent is unreadable, never empty — an empty list reads as an
     /// entry with no posts, which is what a cleared list answers.
@@ -18420,21 +18795,18 @@ impl IslandDemo {
         self.book_status.clear();
     }
 
-    /// The comms surface's ISLAND: the traffic, the strip that says what
-    /// KIND of traffic it is, and the composer.
+    /// The comms surface's ISLAND: the mailbox, the despatch sheet and the
+    /// composer — a mail window over the map.
     ///
-    /// **A floating island, not a modal.** The console's own reasoning
-    /// stands in the field's doc: an inbox is something you read BESIDE the
-    /// map, and a dim over the map is the one thing that makes it
-    /// unreadable. The code was a centred card with a full-frame dim over
-    /// the map — a photograph of the exercise with the traffic laid on top
-    /// of it. This is opaque, square, one 1px `CUT_GREY` edge, and the map
-    /// stays legible around it.
+    /// **A floating island, not a modal.** The console's own reasoning stands
+    /// in the field's doc: an inbox is something you read BESIDE the map, and
+    /// a dim over the map is the one thing that makes it unreadable. This is
+    /// opaque, square, one 1px `CUT_GREY` edge, and the map stays legible
+    /// around it.
     ///
-    /// It stands BELOW the execution rail, because the rail carries the
-    /// comms widget that opens this surface: an island that covered the
-    /// door that opened it would be a surface the operator could only
-    /// close with the ×.
+    /// It stands BELOW the execution rail, because the rail carries the comms
+    /// widget that opens this surface: an island that covered the door that
+    /// opened it would be a surface the operator could only close with the ×.
     fn comms_island(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let top = if self.session.execution {
             self.execution_rail_bottom()
@@ -18449,12 +18821,24 @@ impl IslandDemo {
             0.0
         };
         let height = (self.last_viewport.1 - top - foot - 20.0).clamp(220.0, 620.0);
+        let width = COMMS_ISLAND_W.min((self.last_viewport.0 - 24.0).max(COMMS_ISLAND_MIN_W));
+        // THE PICK IS SETTLED WHERE THE FRAME IS DRAWN, like the chip's ink: a
+        // dozen drains can change the traffic and none of them owns the
+        // reading pane's selection.
+        self.ensure_comms_selection();
+        let body = if width >= COMMS_WIDE_MIN {
+            self.comms_wide_body(cx)
+        } else if self.comms_pane_reading {
+            self.comms_pane(cx)
+        } else {
+            self.comms_list(cx)
+        };
         div()
             .id("comms-island")
             .absolute()
             .top(px(top))
             .right(px(10.0))
-            .w(px(COMMS_ISLAND_W))
+            .w(px(width))
             .h(px(height))
             .bg(rgba(CONSOLE_NIGHT))
             .border(px(view::PANEL_EDGE))
@@ -18472,9 +18856,80 @@ impl IslandDemo {
             .child(self.comms_head(cx))
             .child(self.comms_tab_strip(cx))
             .child(self.comms_scope_strip(cx))
-            .child(self.comms_list(cx))
-            .child(self.comms_composer(cx))
+            .child(body)
             .into_any_element()
+    }
+
+    /// Two panes: the mailbox on the left, the sheet (or the dispatch form) on
+    /// the right.
+    fn comms_wide_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .w(px(COMMS_LIST_W))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .child(self.comms_list(cx)),
+            )
+            .child(div().w(px(1.0)).h_full().flex_shrink_0().bg(rgba(HAIRLINE_SLATE)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(self.comms_pane(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The reading pane: the dispatch form, or the sheet, or what the pane has
+    /// to say when it holds neither.
+    fn comms_pane(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .h_full();
+        // The folded layout's way back. It is drawn only when both panes are
+        // not on screen, because a back target beside a list is a control
+        // that goes nowhere.
+        if self.comms_pane_reading && (self.last_viewport.0 - 24.0) < COMMS_WIDE_MIN {
+            col = col.child(
+                div()
+                    .id("comms-back")
+                    .flex_shrink_0()
+                    .px(px(view::PANEL_PAD))
+                    .pt(px(6.0))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.comms_pane_reading = false;
+                        cx.notify();
+                    }))
+                    .child(button("\u{2039} COMMS", true, false, false)),
+            );
+        }
+        if self.comms_composing {
+            return col.child(self.comms_composer(cx)).into_any_element();
+        }
+        match self.comms_open_memo() {
+            Some(m) => col.child(self.comms_memo(&m, cx)).into_any_element(),
+            None => col
+                .child(
+                    div()
+                        .p(px(view::PANEL_PAD))
+                        .child(note(self.comms_empty_sentence())),
+                )
+                .into_any_element(),
+        }
     }
 
     /// Where the execution rail ENDS, so the comms island can stand below
@@ -18501,8 +18956,8 @@ impl IslandDemo {
         64.0 + n * CARD_H + (n - 1.0).max(0.0) * GAP + verb + 10.0
     }
 
-    /// The island's header: the surface's name, what it holds, its REFRESH
-    /// verb and its own CLOSE.
+    /// The island's header: the surface's name, what it holds, its COMPOSE
+    /// verb, its REFRESH and its own CLOSE.
     ///
     /// The close is the island's own, and it exists because every other
     /// surface in the console has one: an island with no way out but the
@@ -18529,6 +18984,7 @@ impl IslandDemo {
             .gap(px(8.0))
             .h(px(view::title_h()))
             .px(px(view::PANEL_PAD))
+            .flex_shrink_0()
             .child(
                 div()
                     .flex()
@@ -18559,6 +19015,20 @@ impl IslandDemo {
                     .items_center()
                     .gap(px(8.0))
                     .child(machine(count, ink))
+                    .child(
+                        div()
+                            .id("comms-compose")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if view.comms_composing {
+                                    view.comms_composing = false;
+                                    cx.notify();
+                                } else {
+                                    view.open_composer(cx);
+                                }
+                            }))
+                            .child(button("COMPOSE", true, false, self.comms_composing)),
+                    )
                     .child(
                         div()
                             .id("comms-refresh")
@@ -18601,7 +19071,8 @@ impl IslandDemo {
             .flex_row()
             .gap(px(6.0))
             .px(px(view::PANEL_PAD))
-            .pb(px(6.0));
+            .pb(px(6.0))
+            .flex_shrink_0();
         for (i, tab) in CommsTab::ALL.iter().enumerate() {
             let tab = *tab;
             let picked = self.comms_tab == tab;
@@ -18616,6 +19087,7 @@ impl IslandDemo {
                     .when(picked, |d| d.bg(rgba(PANEL_SLATE)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.comms_tab = tab;
+                        view.ensure_comms_selection();
                         cx.notify();
                     }))
                     // The picked tab is in the bright ink, not only on a
@@ -18655,7 +19127,8 @@ impl IslandDemo {
             .flex_row()
             .gap(px(6.0))
             .px(px(view::PANEL_PAD))
-            .pb(px(6.0));
+            .pb(px(6.0))
+            .flex_shrink_0();
         for (i, scope) in CommsScope::ALL.iter().enumerate() {
             let scope = *scope;
             let picked = self.comms_scope == scope;
@@ -18669,6 +19142,7 @@ impl IslandDemo {
                     .when(picked, |d| d.bg(rgba(PANEL_SLATE)))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.comms_scope = scope;
+                        view.ensure_comms_selection();
                         cx.notify();
                     }))
                     .child(
@@ -18683,7 +19157,7 @@ impl IslandDemo {
         strip.into_any_element()
     }
 
-    /// The list: the traffic the strip and the scope select, newest first.
+    /// The mailbox: the traffic the strip and the scope select, newest first.
     ///
     /// **It scrolls, and it clips.** The island has a fixed height and the
     /// list is the one thing inside it that can be longer, so the list
@@ -18780,148 +19254,78 @@ impl IslandDemo {
         }
     }
 
-    /// One message, drawn with the treatment its kind and marking earn.
+    /// One mailbox row: who sent it, when, what it opens with, and the two
+    /// marks that change the decision to read it — the marking and NEW.
     ///
-    /// **The rail is the TYPE and the chip is the MARKING.** They are two
-    /// axes and the wire keeps them apart: a telegram can be TERBATAS and
-    /// an administrative message can be TERBUKA. So the rail is one 1px
-    /// edge in the kind's ink and the classification is a chip in the
-    /// marking's ink — and the marking never becomes a tab, because the
-    /// operator asks "telegram or administrative?", not "open or secret?".
-    ///
-    /// The server's own `border_color` is NOT drawn. The palette belongs to
-    /// `view`, and a hex the server sent would bypass it.
+    /// **A row is a glance, and the sheet is the read.** The old row tried to
+    /// be the message: chips, sender, body and verbs on one line, in 400
+    /// points, which is why nobody could find the addressees.
     fn comms_row(&mut self, m: &MessageView, cx: &mut Context<Self>) -> AnyElement {
         let treatment = CommsTreatment::of(m);
         let kind_ink = treatment.kind_ink();
         let mark_ink = treatment.mark_ink();
         let is_new = self.comms_unseen.contains(&m.id);
-        let mine = m.author_id == Some(self.session.me);
-        let addressed = m.to_me;
-        let read = m.read_at.is_some();
+        let chosen = self.comms_open_id == Some(m.id);
         let id = m.id;
-        // The type's word. A kind this build does not know is shown as the
-        // wire named it, in the structure grey: the console does not fold
-        // an unknown type into one of its own two.
-        let kind_word = match treatment.kind {
-            Some(k) => k.label().to_string(),
-            None => {
-                if m.kind.trim().is_empty() {
-                    "UNKNOWN".to_string()
-                } else {
-                    m.kind.to_uppercase()
-                }
-            }
-        };
-        let kind_chip_ink = match treatment.kind {
-            Some(k) => k.ink(),
-            None => CUT_GREY,
-        };
-
-        let mut chips = div()
+        let mut marks = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(5.0))
+            .gap(px(4.0))
             .flex_shrink_0();
-        if treatment.kind == Some(CommsKind::Telegram) {
-            // The mark that says "radio traffic", and only radio traffic.
-            chips = chips.child(comms_marker(kind_ink));
-        }
-        chips = chips.child(comms_chip(&kind_word, kind_chip_ink));
         if let Some(mark) = treatment.mark {
-            chips = chips.child(comms_chip(mark.label(), mark_ink));
+            marks = marks.child(comms_chip(mark.label(), mark_ink));
         }
         if is_new {
             // NEW is a STATE, never a blink: the console's law is that
             // arrival is announced by being drawn, not by moving.
-            chips = chips.child(comms_chip("NEW", RADAR_CYAN));
+            marks = marks.child(comms_chip("NEW", RADAR_CYAN));
         }
-        // The receipt. A broadcast has none: the server refuses a receipt
-        // for a message nobody was addressed by ("A message sent to
-        // everybody has no individual receipt"), so the row says nothing
-        // about reading one.
-        if let Some(receipt) = comms_receipt(m) {
-            chips = chips.child(comms_chip(
-                if receipt { "READ" } else { "UNREAD" },
-                if receipt { CUT_GREY } else { WARNING_SAND },
-            ));
+        if comms_receipt(m) == Some(false) {
+            marks = marks.child(comms_chip("UNREAD", WARNING_SAND));
         }
-
         let mut who = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .min_w_0();
-        who = who.child(
-            div()
-                .font_family(view::FACE_HUMAN)
-                .text_size(px(view::pt(view::DENSE_PT)))
-                .text_color(rgba(MAP_INK))
-                .child(m.sender.clone()),
-        );
+            .gap(px(4.0))
+            .min_w_0()
+            .flex_1();
+        if treatment.kind == Some(CommsKind::Telegram) {
+            // The mark that says "radio traffic", and only radio traffic —
+            // ADR-0022's decision, kept: a scope marks the row the eye hunts
+            // for, and staff correspondence is not on the net.
+            who = who.child(comms_marker(kind_ink));
+        }
+        who = who
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(view::FACE_HUMAN)
+                    .text_size(px(view::pt(view::DENSE_PT)))
+                    .text_color(rgba(MAP_INK))
+                    .child(m.sender.clone()),
+            );
         if m.assumed {
-            // The identity the server showed and the author it withheld:
-            // a message sent AS a role never names who sent it, and the
-            // console must not guess the author back.
             who = who.child(comms_chip("ASSUMED", CUT_GREY));
         }
-        if mine {
-            who = who.child(comms_chip("SENT", CUT_GREY));
-        }
-
-        let mut verbs = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .flex_shrink_0();
-        if addressed && !read {
-            verbs = verbs.child(
-                div()
-                    .id(("comms-read", id as usize))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.mark_message_read(id, cx);
-                    }))
-                    .child(button("MARK READ", true, false, false)),
-            );
-        }
-        if mine || addressed {
-            // The author withdraws it; an addressee hides it. The server
-            // takes two branches and answers them differently, and only
-            // these two callers may remove a message at all.
-            verbs = verbs.child(
-                div()
-                    .id(("comms-remove", id as usize))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.remove_message(id, cx);
-                    }))
-                    .child(button("REMOVE", true, false, false)),
-            );
-        }
-
         div()
+            .id(("comms-row", id as usize))
             .flex()
             .flex_col()
             .gap(px(3.0))
             .py(px(6.0))
             .px(px(view::PANEL_PAD))
+            .flex_shrink_0()
+            .cursor_pointer()
             .border_l(px(1.0))
             .border_color(rgba(kind_ink))
             .border_b(px(1.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(chips)
-                    .child(div().flex_1())
-                    .child(machine(short_timestamp(&m.at), BODY_SILVER.with_alpha(178))),
-            )
+            .when(chosen, |d| d.bg(rgba(PANEL_SLATE)))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.select_comms_memo(id, cx);
+            }))
             .child(
                 div()
                     .flex()
@@ -18929,17 +19333,362 @@ impl IslandDemo {
                     .items_center()
                     .gap(px(6.0))
                     .child(who)
-                    .child(div().flex_1())
-                    .child(verbs),
+                    // THE EXERCISE'S CLOCK, the same one the sheet prints:
+                    // two clocks on one surface is two readings of one fact.
+                    .child(machine(
+                        short_timestamp(if m.assumed_at.trim().is_empty() {
+                            &m.at
+                        } else {
+                            &m.assumed_at
+                        }),
+                        BODY_SILVER.with_alpha(178),
+                    )),
             )
             .child(
                 div()
-                    .font_family(view::FACE_HUMAN)
-                    .text_size(px(view::pt(view::DENSE_PT)))
-                    .text_color(rgba(BODY_SILVER))
-                    .child(m.content.clone()),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(view::FACE_HUMAN)
+                            .text_size(px(view::pt(view::LABEL_PT)))
+                            .text_color(rgba(BODY_SILVER))
+                            .child(comms_preview(&m.content)),
+                    )
+                    .child(marks),
             )
             .into_any_element()
+    }
+
+    /// The DESPATCH SHEET: one message as the paper form the server models.
+    ///
+    /// The classification is the sheet's own edge, the header is a ruled block
+    /// of label/value rows, the body is a well that keeps its paragraphs, and
+    /// the foot carries the signature, the receipts and the verbs. That is
+    /// what "a formal message" looks like on this console — not a webmail card
+    /// (no shadows, no fill, no avatar) and not a chat bubble.
+    fn comms_memo(&mut self, m: &MessageView, cx: &mut Context<Self>) -> AnyElement {
+        let treatment = CommsTreatment::of(m);
+        let mark_ink = treatment.mark_ink();
+        let kind_ink = treatment.kind_ink();
+        let id = m.id;
+        let mine = m.author_id == Some(self.session.me);
+        let addressed = m.to_me;
+        let read = m.read_at.is_some();
+        let kind_word = match treatment.kind {
+            Some(k) => k.label().to_string(),
+            None if m.kind.trim().is_empty() => "UNKNOWN".to_string(),
+            None => m.kind.to_uppercase(),
+        };
+        let rows = self.memo_rows(m);
+        let lines: Vec<String> = memo_lines(&m.content)
+            .into_iter()
+            .map(|l| l.to_string())
+            .collect();
+        let signature = m
+            .assumed_role
+            .clone()
+            .or_else(|| m.author_name.clone())
+            .unwrap_or_else(|| m.sender.clone());
+
+        let mut sheet = div()
+            .id("comms-memo")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .m(px(view::PANEL_PAD))
+            .border(px(1.0))
+            .border_color(rgba(mark_ink))
+            .overflow_y_scroll();
+        // The band: what this sheet is, in the marking's ink, on the sheet's
+        // own top edge. The paper form's coloured border, translated into the
+        // console's one stroke.
+        sheet = sheet.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .px(px(8.0))
+                .py(px(3.0))
+                .bg(rgba(PANEL_SLATE))
+                .border_b(px(1.0))
+                .border_color(rgba(mark_ink))
+                .child(tracked(
+                    m.class_label.as_str(),
+                    view::LABEL_PT,
+                    mark_ink,
+                ))
+                // The band carries the KIND and nothing else: the degree has
+                // its own header row, and printing it twice on one sheet is
+                // the same fact said two ways.
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(comms_chip(&kind_word, kind_ink)),
+                ),
+        );
+        let mut header = div().flex().flex_col();
+        for (label, value) in rows {
+            header = header.child(memo_row(label, &value));
+        }
+        sheet = sheet.child(header);
+        // THE BODY: its own well, and one line per line. A raw newline in a
+        // child string paints as a space in this toolkit.
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .mx(px(8.0))
+            .my(px(8.0))
+            .p(px(8.0))
+            .bg(rgba(DEEP_WELL))
+            .border(px(1.0))
+            .border_color(rgba(HAIRLINE_SLATE));
+        for line in lines {
+            body = body.child(
+                div()
+                    .font_family(view::FACE_HUMAN)
+                    .text_size(px(view::pt(view::BODY_PT)))
+                    .text_color(rgba(MAP_INK))
+                    .child(line),
+            );
+        }
+        sheet = sheet.child(body);
+        // The foot: signature, receipts and verbs.
+        sheet = sheet.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .px(px(8.0))
+                .pb(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(kit::mono_caps(
+                            "signature",
+                            view::LABEL_PT,
+                            CUT_GREY,
+                        ))
+                        .child(
+                            div()
+                                .font_family(view::FACE_HUMAN)
+                                .text_size(px(view::pt(view::BODY_PT)))
+                                .text_color(rgba(MAP_INK))
+                                .child(signature),
+                        ),
+                )
+                .when(addressed && !m.recipients.is_empty(), |d| {
+                    d.child(self.comms_receipts(m))
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_wrap()
+                        .when(
+                            treatment.kind == Some(CommsKind::Administrative),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id(("comms-reply", id as usize))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            let parent = view
+                                                .session
+                                                .messages
+                                                .iter()
+                                                .find(|m| m.id == id)
+                                                .cloned();
+                                            if let Some(parent) = parent {
+                                                view.open_reply(&parent, cx);
+                                            }
+                                        }))
+                                        .child(button("REPLY", true, false, false)),
+                                )
+                            },
+                        )
+                        .when(addressed && !read, |d| {
+                            d.child(
+                                div()
+                                    .id(("comms-read", id as usize))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.mark_message_read(id, cx);
+                                    }))
+                                    .child(button("MARK READ", true, false, false)),
+                            )
+                        })
+                        .when(mine || addressed, |d| {
+                            d.child(
+                                div()
+                                    .id(("comms-remove", id as usize))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.remove_message(id, cx);
+                                    }))
+                                    .child(button("REMOVE", true, false, false)),
+                            )
+                        }),
+                ),
+        );
+        sheet.into_any_element()
+    }
+
+    /// The sheet's header rows, in the form's own order: who it is from, who
+    /// it is for, when it was written, and the boxes the sender filled.
+    ///
+    /// **An empty field is OMITTED, never drawn as a dash.** The paper form
+    /// has no such line and neither does the record: printing an em-dash for
+    /// a number nobody wrote is the console claiming a field the message does
+    /// not have. There is no SUBJECT row for the same reason — the concept
+    /// gives the message no subject, and inventing one would put a word on the
+    /// record Minos never received.
+    fn memo_rows(&self, m: &MessageView) -> Vec<(&'static str, String)> {
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
+        let from = match (&m.assumed_role, &m.author_name) {
+            (Some(role), Some(author)) => {
+                format!("{role} \u{00b7} sent by {author}")
+            }
+            (Some(role), None) => role.clone(),
+            (None, Some(author)) => author.clone(),
+            (None, None) => m.sender.clone(),
+        };
+        rows.push(("FROM", from));
+        if m.broadcast {
+            rows.push(("TO", "everyone in the exercise".to_string()));
+        } else {
+            let names = |kind: &str| -> String {
+                m.recipients
+                    .iter()
+                    .filter(|r| r.kind == kind || r.kind.is_empty())
+                    .map(|r| self.comms_name_of(r.user_id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            // A live arrival carries no recipient KINDS, so the two lists are
+            // read off one: what the console cannot separate it names as one
+            // list rather than guessing which half is which.
+            let to = names("to");
+            let cc = if m
+                .recipients
+                .iter()
+                .any(|r| r.kind == "cc")
+            {
+                names("cc")
+            } else {
+                String::new()
+            };
+            if to.is_empty() {
+                rows.push((
+                    "TO",
+                    m.recipients
+                        .iter()
+                        .map(|r| self.comms_name_of(r.user_id))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ));
+            } else {
+                rows.push(("TO", to));
+                if !cc.is_empty() {
+                    rows.push(("CC", cc));
+                }
+            }
+        }
+        let date = if m.assumed_at.trim().is_empty() {
+            memo_stamp(&m.at)
+        } else {
+            memo_stamp(&m.assumed_at)
+        };
+        if !date.is_empty() {
+            rows.push(("DATE", date));
+        }
+        if !m.degree.trim().is_empty() {
+            rows.push(("DEGREE", m.degree.clone()));
+        }
+        for (label, value) in [
+            ("NUMBER", &m.registration_number),
+            ("CALLSIGN", &m.callsign),
+            ("GROUP", &m.group_name),
+            ("PER", &m.per),
+            ("NOTE", &m.sending_note),
+        ] {
+            if !value.trim().is_empty() {
+                rows.push((label, value.clone()));
+            }
+        }
+        if m.sender_deleted_at.is_some() {
+            rows.push((
+                "STATE",
+                "withdrawn by its author \u{2014} still on the record".to_string(),
+            ));
+        }
+        rows
+    }
+
+    /// The receipt matrix, on the sheet's own foot: who was addressed and who
+    /// has read it.
+    ///
+    /// The sender is the reader this is drawn FOR — a receipt is the one thing
+    /// a sender cannot otherwise know. A broadcast has none: the server refuses
+    /// a receipt for a message nobody was addressed by.
+    fn comms_receipts(&self, m: &MessageView) -> AnyElement {
+        let mut col = div().flex().flex_col().gap(px(2.0)).child(kit::mono_caps(
+            "receipts",
+            view::LABEL_PT,
+            CUT_GREY,
+        ));
+        for r in &m.recipients {
+            if r.deleted {
+                continue;
+            }
+            let state = if r.read_at.is_some() {
+                ("READ", CUT_GREY)
+            } else {
+                ("UNREAD", WARNING_SAND)
+            };
+            let list = if r.kind.is_empty() { "" } else { r.kind.as_str() };
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(view::FACE_HUMAN)
+                            .text_size(px(view::pt(view::LABEL_PT)))
+                            .text_color(rgba(BODY_SILVER))
+                            .child(format!(
+                                "{} {}",
+                                self.comms_name_of(r.user_id),
+                                list.to_uppercase()
+                            )),
+                    )
+                    .child(div().flex_1())
+                    .child(machine(state.0, state.1)),
+            );
+        }
+        col.into_any_element()
     }
 
     /// The messages the kind strip and the scope row select.
@@ -19002,30 +19751,42 @@ impl IslandDemo {
             .into_any_element()
     }
 
-    /// The composer: the pickers the server honours, the one text field,
-    /// and the SEND.
+    /// The DISPATCH FORM: the pickers the server honours, the form's own
+    /// boxes, the one body well, and the SEND.
     ///
-    /// **One text field, not two.** The content field is the console's own
-    /// hand-rolled input at index 10 — the same one every other composer
-    /// uses — and the pickers beside it are small targets, not fields.
+    /// **The envelope is a disclosure, and the line in front of it is the
+    /// draft's state.** The island is short and the sheet beside it needs the
+    /// room; an operator reading `TELEGRAM · TERBATAS · SEGERA · BRAVO-1` knows
+    /// what SEND will send without opening anything.
     fn comms_composer(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let armed = self.session.execution;
         let status = self.msg_status.clone();
         let mut col = div()
+            .id("comms-dispatch")
             .flex()
             .flex_col()
+            .flex_1()
+            .min_h_0()
             .gap(px(6.0))
-            .flex_shrink_0()
             .px(px(view::PANEL_PAD))
-            .py(px(view::PANEL_PAD));
-        // The console's only divider: a tracked label and a rule to the
-        // edge. It says what the half below it is.
-        col = col.child(section("compose"));
-        col = col.child(self.comms_pickers(cx));
-        // The message field, with the label above it: the same form order
-        // every other field on this console uses.
+            .py(px(view::PANEL_PAD))
+            .overflow_y_scroll();
+        col = col.child(section("dispatch"));
+        col = col.child(self.comms_origin_line(cx));
+        col = col.child(self.comms_kind_picker(cx));
+        col = col.child(self.comms_identity_picker(cx));
+        col = col.child(self.comms_audience_picker(cx));
+        col = col.child(self.comms_envelope_line(cx));
+        if self.comms_pickers_open {
+            col = col.child(self.comms_envelope_boxes(cx));
+            col = col.child(self.comms_degree_picker(cx));
+            col = col.child(self.comms_mark_picker(cx));
+        }
+        if self.msg_draft.reply_to.is_some() {
+            col = col.child(self.comms_reply_line(cx));
+        }
         col = col.child(kit::mono_caps("message", view::LABEL_PT, CUT_GREY));
-        col = col.child(self.compose_field(12, cx));
+        col = col.child(self.comms_body_field(cx));
         col = col.child(
             div()
                 .flex()
@@ -19060,60 +19821,85 @@ impl IslandDemo {
         col.into_any_element()
     }
 
-    /// The composer's pickers: the fields the server honours and the
-    /// console does not guess.
+    /// The form's one-line truth about WHERE a send would speak from.
     ///
-    /// **Every option is the server's.** The kinds are its closed set of
-    /// two, the markings are the three it validates, the degrees come from
-    /// its own catalogue, the roles are the ones THIS game has issued, and
-    /// the seats are the roster. Nothing here is a hard-coded number and
-    /// nothing here is a verb the server would refuse.
-    fn comms_pickers(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        // The pickers are a DISCLOSURE, not a wall.
-        //
-        // The island is short — the commander's rail owns the bottom of
-        // the window and the execution rail the top — and a composer that
-        // takes half of what is left leaves the traffic, which is the
-        // half that matters, with room for one and a half rows. So the
-        // envelope is shown as ONE LINE that says what the message will
-        // be, and the controls behind it are opened when the operator
-        // wants to change it.
-        //
-        // The line is not a caption of the draft; it IS the draft's
-        // state, in the console's own chips: the kind, the marking, the
-        // degree and who it goes to. An operator reading it knows what
-        // the SEND button will send without opening anything.
-        let mut col = div().flex().flex_col().gap(px(4.0));
-        col = col.child(self.comms_envelope_line(cx));
-        if self.comms_pickers_open {
-            // The kind and the marking share a line, and the degree and
-            // the identity share the next: the composer's controls are a
-            // STRIP, not a wall. The surface's other half is a list, and
-            // a composer that takes the island leaves nothing to read.
-            let mut line = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .flex_wrap();
-            line = line.child(self.comms_kind_picker(cx));
-            line = line.child(self.comms_mark_picker(cx));
-            col = col.child(line);
-            let mut line = div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(5.0))
-                .flex_wrap();
-            line = line.child(self.comms_degree_picker(cx));
-            line = line.child(self.comms_identity_picker(cx));
-            col = col.child(line);
-            col = col.child(self.comms_audience_picker(cx));
+    /// The server resolves this, not the console: a persona speaks from the
+    /// node the operator named, and a commander speaks from the post they
+    /// hold. When the chain cannot be resolved the composer says why and the
+    /// SEND is not offered — the console hides a verb the server would refuse.
+    fn comms_origin_line(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .flex_wrap();
+        row = row.child(kit::mono_caps("from", view::LABEL_PT, CUT_GREY));
+        if self.msg_draft.kind == CommsKind::Administrative {
+            return row
+                .child(comms_value_chip("the staff net", CUT_GREY))
+                .into_any_element();
         }
-        col.into_any_element()
+        if self.msg_address.busy {
+            return row
+                .child(comms_value_chip("reading the chain\u{2026}", CUT_GREY))
+                .into_any_element();
+        }
+        match (&self.msg_address.data, &self.msg_address.error) {
+            (Some(address), _) => {
+                if let Some(origin) = &address.origin {
+                    row = row.child(comms_value_chip(&origin.name, MAP_INK));
+                    if !origin.kind.is_empty() {
+                        row = row.child(comms_chip(&origin.kind.to_uppercase(), CUT_GREY));
+                    }
+                    return row.into_any_element();
+                }
+                row.child(comms_value_chip("no origin published", CUT_GREY))
+                    .into_any_element()
+            }
+            (None, Some(why)) => row
+                .child(
+                    div()
+                        .font_family(view::FACE_HUMAN)
+                        .text_size(px(view::pt(view::LABEL_PT)))
+                        .text_color(rgba(WARNING_SAND))
+                        .child(why.clone()),
+                )
+                .into_any_element(),
+            (None, None) if self.comms_is_staff() => {
+                let mut row = row.child(
+                    div()
+                        .font_family(view::FACE_HUMAN)
+                        .text_size(px(view::pt(view::LABEL_PT)))
+                        .text_color(rgba(BODY_SILVER.with_alpha(178)))
+                        .child(
+                            "name the node this speaks from \u{2014} the role says who, \
+                             the node says where from",
+                        ),
+                );
+                // The disclosure opens the node picker, which is where the
+                // answer to this sentence lives. A note with no way to act on
+                // it is a dead end.
+                row = row.child(
+                    div()
+                        .id("comms-origin-open")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.comms_pickers_open = true;
+                            cx.notify();
+                        }))
+                        .child(button("AS / FROM", true, false, self.comms_pickers_open)),
+                );
+                row.into_any_element()
+            }
+            (None, None) => row
+                .child(comms_value_chip("reading\u{2026}", CUT_GREY))
+                .into_any_element(),
+        }
     }
 
-    /// The composer's envelope, on one line: what a SEND would send.
+    /// The composer's envelope, on one line: what a SEND would send, and the
+    /// disclosure that opens the controls behind it.
     ///
     /// **It is the draft's state, not a caption of it.** The kind, the
     /// marking, the degree and the audience are the four things the
@@ -19146,7 +19932,7 @@ impl IslandDemo {
                     view.comms_pickers_open = !view.comms_pickers_open;
                     cx.notify();
                 }))
-                .child(button("DISPATCH", true, false, self.comms_pickers_open)),
+                .child(button("ENVELOPE", true, false, self.comms_pickers_open)),
         );
         row = row.child(comms_chip(kind.label(), kind.ink()));
         row = row.child(comms_chip(mark.label(), mark.ink()));
@@ -19157,20 +19943,18 @@ impl IslandDemo {
 
     /// Who the draft goes to, in one phrase.
     ///
-    /// The names come from the roster, and the phrase says the list as
-    /// well: a message to two seats and a message to one are different
-    /// dispatches, and a reader must not have to count chips.
+    /// The names come from the chain (call signs) and fall back to the roster,
+    /// and the phrase says the list as well: a message to two posts and a
+    /// message to one are different dispatches, and a reader must not have to
+    /// count chips.
     fn comms_audience_summary(&self) -> String {
-        let name_of = |uid: i64| {
-            self.session
-                .msg_audience
-                .iter()
-                .find(|s| s.user_id == uid)
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| format!("user {uid}"))
-        };
-        let mut names: Vec<String> = self.msg_draft.to.iter().map(|u| name_of(*u)).collect();
-        names.extend(self.msg_draft.cc.iter().map(|u| name_of(*u)));
+        let mut names: Vec<String> = self
+            .msg_draft
+            .to
+            .iter()
+            .map(|u| self.comms_name_of(*u))
+            .collect();
+        names.extend(self.msg_draft.cc.iter().map(|u| self.comms_name_of(*u)));
         match names.len() {
             0 => "everyone".to_string(),
             1 => names[0].clone(),
@@ -19185,9 +19969,9 @@ impl IslandDemo {
     /// Judges and the Game Master"), so a seat that cannot send it is
     /// never offered it.
     fn comms_kind_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let judge = self.own_seat().is_some_and(|s| s.judge);
+        let staff = self.comms_is_staff();
         let picked = self.msg_draft.kind;
-        let kinds = comms_offered_kinds(judge);
+        let kinds = comms_offered_kinds(staff);
         let mut row = div()
             .flex()
             .flex_row()
@@ -19204,6 +19988,7 @@ impl IslandDemo {
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.set_msg_kind(kind);
+                        view.request_addressing(cx);
                         cx.notify();
                     }))
                     .child(button(kind.label(), true, false, on)),
@@ -19287,28 +20072,24 @@ impl IslandDemo {
         row.into_any_element()
     }
 
-    /// The AUDIENCE picker: the roster, by name, into TO and into CC.
+    /// The AUDIENCE: the posts the chain says this origin can reach, as call
+    /// signs and posts, with the copies the chain obliges.
     ///
-    /// **The roster and nothing more.** The server refuses an audience that
-    /// is not in the exercise, and for a telegram it refuses a recipient
-    /// who commands nothing — and the roster does not say who commands
-    /// what, so the console cannot grey a seat out on a guess. It offers
-    /// the seats and lets the server rule on the ones it would refuse.
-    ///
-    /// **ONE row of seats, and a target.** A seat's chip says where the
-    /// seat is ("Super User · TO"), so the console keeps its one
-    /// selection treatment — a cyan edge and the bright ink — and the
-    /// reader never has to remember which way the target was pointing.
-    /// One row per seat would be a wall of eight rows in a surface whose
-    /// other half is a LIST.
+    /// **It is the server's answer, not the roster.** The roster does not say
+    /// who holds a command post, so a picker built from it offers recipients
+    /// the send refuses ("A Telegram message is addressed to a command post,
+    /// and `X` holds none in this game"). For ADMINISTRATIVE mail — which walks
+    /// no chain — the roster IS the answer, and it says so.
     fn comms_audience_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let admin = self.msg_draft.kind == CommsKind::Administrative;
+        let mut col = div().flex().flex_col().gap(px(4.0));
         let mut row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(5.0))
             .flex_wrap();
-        row = row.child(kit::mono_caps("audience", view::LABEL_PT, CUT_GREY));
+        row = row.child(kit::mono_caps("to", view::LABEL_PT, CUT_GREY));
         // The target: where the next pick lands.
         for (i, target) in [AudienceTarget::To, AudienceTarget::Cc].iter().enumerate() {
             let t = *target;
@@ -19324,48 +20105,183 @@ impl IslandDemo {
                     .child(button(t.label(), true, false, on)),
             );
         }
-        let seats = self.session.msg_audience.clone();
-        if seats.is_empty() {
-            row = row.child(
+        // The names already chosen, so the row is the draft and not a menu.
+        let mut chosen = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .flex_wrap();
+        for (i, id) in self.msg_draft.to.clone().iter().enumerate() {
+            let uid = *id;
+            chosen = chosen.child(
                 div()
-                    .font_family(view::FACE_HUMAN)
-                    .text_size(px(view::pt(view::LABEL_PT)))
-                    .text_color(rgba(BODY_SILVER.with_alpha(178)))
-                    .child("no seats to address \u{2014} this goes to the whole exercise"),
-            );
-            return row.into_any_element();
-        }
-        for (i, seat) in seats.iter().enumerate() {
-            let uid = seat.user_id;
-            let in_to = self.msg_draft.to.contains(&uid);
-            let in_cc = self.msg_draft.cc.contains(&uid);
-            let where_to = if in_to {
-                Some("TO")
-            } else if in_cc {
-                Some("CC")
-            } else {
-                None
-            };
-            let picked = match self.msg_audience_target {
-                AudienceTarget::To => in_to,
-                AudienceTarget::Cc => in_cc,
-            };
-            let name = seat.name.clone();
-            let label = match where_to {
-                Some(list) => format!("{name} \u{00b7} {list}"),
-                None => name,
-            };
-            row = row.child(
-                div()
-                    .id(("comms-seat", i))
+                    .id(("comms-to", i))
                     .cursor_pointer()
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.toggle_audience(uid, cx);
                     }))
-                    .child(comms_seat_chip(&label, picked)),
+                    .child(comms_seat_chip(&format!("{} \u{00b7} TO", self.comms_name_of(uid)), true)),
             );
         }
-        row.into_any_element()
+        let required = self.required_cc();
+        let mut cc_index = 0usize;
+        for id in self.msg_draft.cc.clone() {
+            // THE CHAIN'S COPIES ARE LOCKED. They are not the operator's to
+            // remove: a telegram that drops one is refused at send, so the
+            // chip says so and has no press handler.
+            if required.contains(&id) {
+                chosen = chosen.child(comms_locked_chip(&format!(
+                    "{} \u{00b7} CC",
+                    self.comms_name_of(id)
+                )));
+                continue;
+            }
+            let uid = id;
+            chosen = chosen.child(
+                div()
+                    .id(("comms-cc", cc_index))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.toggle_audience(uid, cx);
+                    }))
+                    .child(comms_seat_chip(&format!("{} \u{00b7} CC", self.comms_name_of(uid)), true)),
+            );
+            cc_index += 1;
+        }
+        col = col.child(row.child(chosen));
+        // The pool: the posts to pick, or the server's sentence about why
+        // there are none.
+        let mut pool = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(5.0))
+            .flex_wrap();
+        if admin {
+            let seats = self.session.msg_audience.clone();
+            if seats.is_empty() {
+                pool = pool.child(
+                    div()
+                        .font_family(view::FACE_HUMAN)
+                        .text_size(px(view::pt(view::LABEL_PT)))
+                        .text_color(rgba(BODY_SILVER.with_alpha(178)))
+                        .child("no seats to address \u{2014} this goes to the whole exercise"),
+                );
+            }
+            for (i, seat) in seats.iter().enumerate() {
+                let uid = seat.user_id;
+                if self.msg_draft.to.contains(&uid) || self.msg_draft.cc.contains(&uid) {
+                    continue;
+                }
+                let name = seat.name.clone();
+                pool = pool.child(
+                    div()
+                        .id(("comms-seat", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.toggle_audience(uid, cx);
+                        }))
+                        .child(comms_seat_chip(&name, false)),
+                );
+            }
+        } else {
+            match (self.msg_address.busy, &self.msg_address.data) {
+                (true, _) => {
+                    pool = pool.child(
+                        div()
+                            .font_family(view::FACE_HUMAN)
+                            .text_size(px(view::pt(view::LABEL_PT)))
+                            .text_color(rgba(BODY_SILVER.with_alpha(178)))
+                            .child("reading the chain\u{2026}"),
+                    );
+                }
+                (false, Some(address)) => {
+                    let people = address.addressees.clone();
+                    for (i, person) in people.iter().enumerate() {
+                        let uid = person.user_id;
+                        if self.msg_draft.to.contains(&uid) || self.msg_draft.cc.contains(&uid) {
+                            continue;
+                        }
+                        let label = post_label(person);
+                        pool = pool.child(
+                            div()
+                                .id(("comms-post", i))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.toggle_audience(uid, cx);
+                                }))
+                                .child(comms_seat_chip(&label, false)),
+                        );
+                    }
+                    if address.addressees.is_empty() && address.blocked.is_empty() {
+                        pool = pool.child(
+                            div()
+                                .font_family(view::FACE_HUMAN)
+                                .text_size(px(view::pt(view::LABEL_PT)))
+                                .text_color(rgba(BODY_SILVER.with_alpha(178)))
+                                .child(
+                                    "the chain reaches nobody from this origin \u{2014} \
+                                     a broadcast still goes to the whole exercise",
+                                ),
+                        );
+                    }
+                }
+                (false, None) => {}
+            }
+        }
+        col = col.child(pool);
+        // The ladder, for the first TO target: where the message travels.
+        if let (Some(address), Some(target)) = (
+            self.msg_address.data.as_ref(),
+            self.msg_draft.to.first().copied(),
+        ) {
+            let route = chain_route(address, target);
+            if route.len() > 1 {
+                let mut ladder = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_wrap();
+                for (i, hop) in route.iter().enumerate() {
+                    if i > 0 {
+                        ladder = ladder.child(machine("\u{2192}", CUT_GREY));
+                    }
+                    ladder = ladder.child(comms_value_chip(
+                        hop,
+                        if i == 0 || i + 1 == route.len() {
+                            MAP_INK
+                        } else {
+                            CUT_GREY
+                        },
+                    ));
+                }
+                col = col.child(ladder);
+            }
+            // The posts the chain cannot reach, with the sentence to act on.
+            for broken in &address.blocked {
+                let name = broken
+                    .post
+                    .as_ref()
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| "a post".to_string());
+                col = col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .font_family(view::FACE_HUMAN)
+                                .text_size(px(view::pt(view::LABEL_PT)))
+                                .text_color(rgba(BUTTON_LABEL))
+                                .child(format!("{name} \u{2014} {}", broken.detail)),
+                        ),
+                );
+            }
+        }
+        col.into_any_element()
     }
 
     /// The IDENTITY picker: the role a judge speaks AS, and the node it
@@ -19384,8 +20300,8 @@ impl IslandDemo {
     /// drawn for one — a control the server does not read is a control
     /// that lies.
     fn comms_identity_picker(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let judge = self.own_seat().is_some_and(|s| s.judge);
-        if !comms_offers_identity(judge, self.msg_draft.kind) {
+        let staff = self.comms_is_staff();
+        if !comms_offers_identity(staff, self.msg_draft.kind) {
             return div().into_any_element();
         }
         // ONE line: the role and the node, side by side. They are two
@@ -19424,14 +20340,183 @@ impl IslandDemo {
                 div()
                     .id(("comms-node", i))
                     .cursor_pointer()
+                    // THE NODE CHOOSES THE ORIGIN, so it re-asks the chain:
+                    // one node's reach is not another's.
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.msg_draft.hierarchy_node = Some(gid);
+                        view.request_addressing(cx);
                         cx.notify();
                     }))
                     .child(button(&name, true, false, on)),
             );
         }
         row.into_any_element()
+    }
+
+    /// The form's own five boxes, under the ENVELOPE disclosure.
+    ///
+    /// Concept [7] marks all five "?" — `Panggilan`, `Instr. Mengirim`,
+    /// `Grup`, `Per` and the registration number — and Minos keeps them as
+    /// free text with the concept's own limits. They are drawn only when the
+    /// disclosure is open: the envelope line above already says what the send
+    /// will carry, and five rows of empty boxes is a form nobody asked for.
+    fn comms_envelope_boxes(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div().flex().flex_col().gap(px(4.0));
+        for (idx, label, hint) in [
+            (26, "number", "Nomor \u{2014} as the form prints it"),
+            (27, "call sign", "Panggilan"),
+            (28, "sending note", "Instr. Mengirim"),
+            (29, "group", "Grup"),
+            (30, "per", "Per"),
+        ] {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(div().w(px(76.0)).flex_shrink_0().child(kit::mono_caps(
+                        label,
+                        view::LABEL_PT,
+                        CUT_GREY,
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.compose_field(idx, cx)))
+                    .when(!hint.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w(px(94.0))
+                                .flex_shrink_0()
+                                .child(kit::note(hint, CUT_GREY)),
+                        )
+                    }),
+            );
+        }
+        col.into_any_element()
+    }
+
+    /// The reply the draft answers, and the way to stop answering it.
+    fn comms_reply_line(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let parent = self
+            .msg_draft
+            .reply_to
+            .and_then(|id| self.session.messages.iter().find(|m| m.id == id).cloned());
+        let label = match parent {
+            Some(p) => format!("RE: {} \u{00b7} {}", p.sender, memo_stamp(&p.assumed_at)),
+            None => "RE: a message this console no longer holds".to_string(),
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(kit::mono_caps("reply", view::LABEL_PT, CUT_GREY))
+            .child(
+                div()
+                    .font_family(view::FACE_HUMAN)
+                    .text_size(px(view::pt(view::LABEL_PT)))
+                    .text_color(rgba(BODY_SILVER))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .id("comms-reply-clear")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.msg_draft.reply_to = None;
+                        cx.notify();
+                    }))
+                    .child(button("\u{00d7}", true, false, false)),
+            )
+            .into_any_element()
+    }
+
+    /// The BODY: three lines of well, because a despatch is written in
+    /// paragraphs and one line of a message is a text box.
+    ///
+    /// `Shift+Enter` breaks the line and `Enter` sends ([`Self::compose_key`]),
+    /// which is the shape every mail client uses and the shape the console's
+    /// single-line field did not.
+    fn comms_body_field(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let idx = 12;
+        let handle = match self.compose_handles[idx].clone() {
+            Some(h) => h,
+            None => {
+                let h = cx.focus_handle();
+                self.compose_handles[idx] = Some(h.clone());
+                h
+            }
+        };
+        let text = self.msg_draft.content.clone();
+        let empty = text.is_empty();
+        let lines = memo_lines(&text).len().max(1);
+        let focused = self.compose_focus == idx;
+        let mut col = div()
+            .id("comms-body")
+            .track_focus(&handle)
+            .cursor(CursorStyle::IBeam)
+            .h(px(view::field_h() * 3.0))
+            .w_full()
+            .px(px(6.0))
+            .py(px(4.0))
+            .rounded(px(CONTROL_RADIUS))
+            .bg(rgba(DEEP_WELL))
+            .border(px(1.0))
+            .border_color(rgba(if focused { RADAR_CYAN } else { HAIRLINE_SLATE }))
+            .flex()
+            .flex_col()
+            .gap(px(1.0))
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, _, window, cx| {
+                    window.focus(&handle);
+                    view.compose_focus = idx;
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |view, ev: &KeyDownEvent, window, cx| {
+                view.compose_key(idx, &ev.keystroke, window, cx);
+            }));
+        if empty {
+            col = col.child(
+                div()
+                    .font_family(view::FACE_HUMAN)
+                    .text_size(px(view::pt(view::BODY_PT)))
+                    .text_color(rgba(IDLE_GREY))
+                    .child("\u{2014}"),
+            );
+        } else {
+            for line in memo_lines(&text) {
+                col = col.child(
+                    div()
+                        .font_family(view::FACE_HUMAN)
+                        .text_size(px(view::pt(view::BODY_PT)))
+                        .text_color(rgba(MAP_INK))
+                        .child(line.to_string()),
+                );
+            }
+        }
+        if focused {
+            col = col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(12.0))
+                            .bg(rgba(RADAR_CYAN)),
+                    )
+                    .child(kit::mono_caps(
+                        format!("{lines} line(s) \u{00b7} shift+enter breaks"),
+                        view::LABEL_PT,
+                        CUT_GREY,
+                    )),
+            );
+        }
+        col.into_any_element()
     }
 
     /// Pick the kind, and take the identity with it.
@@ -19447,6 +20532,14 @@ impl IslandDemo {
             self.msg_draft.hierarchy_node = None;
             self.msg_draft.reply_to = None;
         }
+        // A CHAIN IS A TELEGRAM'S. The audience a telegram may reach is not
+        // the staff net an administrative message goes to, so the lists are
+        // not carried across the kind: a draft that kept them would send to
+        // people the new kind's picker never offered.
+        self.msg_draft.to.clear();
+        self.msg_cc_manual.clear();
+        self.msg_draft.cc.clear();
+        self.msg_address = MsgAddressState::default();
     }
 
     /// Put a seat in the picker's TARGET list, or take it out again.
@@ -19455,21 +20548,32 @@ impl IslandDemo {
     /// and the same seat in `cc`, and a draft that says both is a draft
     /// that says two things about one seat. So a pick in the target list
     /// takes the seat out of the other one.
+    ///
+    /// **The CC list is derived, not edited.** The chain's copies are added
+    /// for the operator ([`Self::sync_draft_cc`]) and cannot be removed here,
+    /// because a telegram that drops one is refused at send.
     fn toggle_audience(&mut self, user_id: i64, cx: &mut Context<Self>) {
         let into_cc = self.msg_audience_target == AudienceTarget::Cc;
         if into_cc {
-            if self.msg_draft.cc.contains(&user_id) {
-                self.msg_draft.cc.retain(|id| *id != user_id);
-            } else {
-                self.msg_draft.cc.push(user_id);
+            if self.msg_cc_manual.contains(&user_id) {
+                self.msg_cc_manual.retain(|id| *id != user_id);
+            } else if !self.required_cc().contains(&user_id) {
+                self.msg_cc_manual.push(user_id);
                 self.msg_draft.to.retain(|id| *id != user_id);
             }
         } else if self.msg_draft.to.contains(&user_id) {
             self.msg_draft.to.retain(|id| *id != user_id);
+        } else if self.required_cc().contains(&user_id) {
+            // A POST ON THE CHAIN IS COPIED, NOT ADDRESSED. The server refuses
+            // one person in `to` and `cc` at once, and the middle of a chain
+            // is what the chain obliges a copy to — so the pick is refused
+            // here rather than sent as a draft the server would reject.
+            return;
         } else {
             self.msg_draft.to.push(user_id);
-            self.msg_draft.cc.retain(|id| *id != user_id);
+            self.msg_cc_manual.retain(|id| *id != user_id);
         }
+        self.sync_draft_cc();
         // A broadcast may only be TERBUKA, so dropping the last name puts
         // the marking back where the server will take it.
         if self.msg_draft.to.is_empty() && self.msg_draft.cc.is_empty() {
@@ -19482,7 +20586,9 @@ impl IslandDemo {
     ///
     /// The strip filters what the console already holds, so this is not a
     /// filter request — it is a REFRESH, for the operator who suspects the
-    /// list is behind.
+    /// list is behind. The chain is re-read with it when the dispatch form is
+    /// open, because a task organisation that changed under the operator is
+    /// exactly the thing this verb exists for.
     fn refresh_inbox(&mut self, cx: &mut Context<Self>) {
         if self.msg_busy {
             return;
@@ -19490,6 +20596,12 @@ impl IslandDemo {
         self.msg_busy = true;
         self.msg_status = Status::pending("refreshing\u{2026}".to_string());
         let _ = self.order_tx.send(ToBinary::RefreshInbox);
+        if self.comms_composing {
+            // Force the read: the cached answer is what the operator has just
+            // stopped trusting.
+            self.msg_address.data = None;
+            self.request_addressing(cx);
+        }
         cx.notify();
     }
 
@@ -19544,6 +20656,15 @@ impl IslandDemo {
             }
         } else {
             self.comms_open = true;
+            // The newest memo is what an operator opening comms wants, and a
+            // pane with nothing in it while the list shows twenty reads as a
+            // broken surface.
+            if self.comms_open_id.is_none() {
+                self.comms_open_id = self.session.messages.iter().map(|m| m.id).max();
+            }
+            if self.comms_composing {
+                self.request_addressing(cx);
+            }
         }
         cx.notify();
     }
@@ -32480,6 +33601,15 @@ impl IslandDemo {
             // The launcher's JOIN A ROOM key. It is the last field so the
             // existing index space keeps its numbers.
             25 => &self.join_key,
+            // THE DESPATCH FORM'S FIVE BOXES, after the join key so the
+            // existing index space keeps its numbers. Concept [7] marks all
+            // five "?" and Minos keeps them as free text; they are boxes the
+            // operator fills, not enums.
+            26 => &self.msg_draft.registration_number,
+            27 => &self.msg_draft.callsign,
+            28 => &self.msg_draft.sending_note,
+            29 => &self.msg_draft.group_name,
+            30 => &self.msg_draft.per,
             _ => &self.book_title,
         }
     }
@@ -32500,6 +33630,11 @@ impl IslandDemo {
             17 => &mut self.composer_step.start_hour,
             18 => &mut self.composer_step.end_hour,
             25 => &mut self.join_key,
+            26 => &mut self.msg_draft.registration_number,
+            27 => &mut self.msg_draft.callsign,
+            28 => &mut self.msg_draft.sending_note,
+            29 => &mut self.msg_draft.group_name,
+            30 => &mut self.msg_draft.per,
             // The window's five fields, at the END of the index space so the
             // twenty the other forms own keep their numbers. The order is
             // `WindowDraft::fields`' order — the day, the real clock's two
@@ -32599,11 +33734,25 @@ impl IslandDemo {
         // retype twenty-two characters by hand. The clipboard is read here,
         // control characters filtered exactly as the typing path filters
         // them, so the field's rule is one rule.
+        //
+        // THE MESSAGE BODY IS THE ONE FIELD THAT KEEPS ITS LINE BREAKS: an
+        // order is written in paragraphs, and a paste that flattened them
+        // into one line would be the console editing the sender's words. A
+        // carriage return becomes a newline so a paste from another window
+        // lands the way it looked.
         if k.modifiers.secondary() && k.key.eq_ignore_ascii_case("v") {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let pasted: String = text
                     .chars()
-                    .filter(|c| !c.is_control())
+                    .filter_map(|c| {
+                        if idx == 12 && (c == '\n' || c == '\r') {
+                            Some('\n')
+                        } else if c.is_control() {
+                            None
+                        } else {
+                            Some(c)
+                        }
+                    })
                     .collect();
                 self.draft_field_mut(idx).push_str(&pasted);
             }
@@ -32612,6 +33761,15 @@ impl IslandDemo {
         }
         match k.key.as_str() {
             "enter" => {
+                // THE BODY TAKES PARAGRAPHS. `Shift+Enter` is a line break
+                // and a bare `Enter` is the send, because the field's own
+                // legend says so and a message that cannot hold a second
+                // paragraph is a telegram written in a text box.
+                if idx == 12 && k.modifiers.shift {
+                    self.draft_field_mut(12).push('\n');
+                    cx.notify();
+                    return;
+                }
                 // The row decides the verb: the draft submits the session,
                 // the form creates the scenario, the book's step row adds its
                 // step, the telegram row sends its telegram, and the
@@ -32646,6 +33804,9 @@ impl IslandDemo {
                     13..=15 => 13 + (idx - 13 + 1) % 3,
                     16..=18 => 16 + (idx - 16 + 1) % 3,
                     25 => 25,
+                    // The despatch form's five boxes cycle among
+                    // themselves, like every other form on this console.
+                    26..=30 => 26 + (idx - 26 + 1) % 5,
                     _ => 19,
                 };
                 self.compose_focus = next;
@@ -37403,6 +38564,11 @@ impl IslandDemo {
         self.note_step_pointer();
         // The comms chip's ink, settled where the frame is drawn.
         self.note_comms_latest();
+        // AND THE COMPOSER'S CHAIN, settled the same way and for the same
+        // reason: the surface can be opened by a capture seed or by the rail
+        // widget, and neither is a drain that would have asked. A read in the
+        // air is already settling; this asks only when nothing has.
+        self.note_comms_chain(cx);
         // The size the map is asked for, measured from the window: the
         // picture is drawn at the window's own device pixels, so it is not a
         // small map stretched over a big one.
@@ -39155,6 +40321,148 @@ fn separator() -> impl IntoElement {
     div().h(px(1.0)).w_full().bg(rgba(HAIRLINE_SLATE))
 }
 
+// ---------------------------------------------------------------------------
+// The despatch form's arithmetic
+//
+// The memo, the mailbox row, the chain and the envelope are drawn by the
+// shell, but the four facts they turn on are ARITHMETIC, and arithmetic gets
+// a test. The server's answer is the input; nothing here invents a field.
+// ---------------------------------------------------------------------------
+
+/// A server stamp as the despatch form prints it: `DD/MM/YYYY HH:mm:ss`.
+///
+/// The concept's own format ([7.9], [7.12.6]) and the one thing about the
+/// memo a reader will notice if it is wrong. The TIME IS THE EXERCISE'S: the
+/// stamp's own offset is kept rather than converted to this machine's, because
+/// the operator is reading the scenario clock and not the wall.
+///
+/// A stamp the console cannot read is printed AS READ rather than dropped: a
+/// date nobody can parse is still the server's statement, and a blank one
+/// would be the console claiming there is no time on the message.
+fn memo_stamp(stamp: &str) -> String {
+    let stamp = stamp.trim();
+    if stamp.is_empty() {
+        return String::new();
+    }
+    let Some((date, rest)) = stamp.split_once('T').or_else(|| stamp.split_once(' ')) else {
+        return stamp.to_string();
+    };
+    let clock = rest
+        .split('+')
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('Z')
+        .trim_end_matches('z');
+    let clock = clock.split('.').next().unwrap_or(clock);
+    let mut parts = date.split('-');
+    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return stamp.to_string();
+    };
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 || clock.len() < 5 {
+        return stamp.to_string();
+    }
+    format!("{day}/{month}/{year} {clock}")
+}
+
+/// The body's lines, in order.
+///
+/// **GPUI honours no raw newline inside a child string**, so a body that keeps
+/// its paragraphs is a body split into lines and drawn line by line. Empty
+/// lines are kept: a paragraph break is the sender's, not the layout's.
+fn memo_lines(content: &str) -> Vec<&str> {
+    if content.is_empty() {
+        return vec![""];
+    }
+    content.split('\n').collect()
+}
+
+/// One line of a message, for the mailbox row: its first line, elided.
+///
+/// The row is a GLANCE, and the memo is the read. A preview that re-wrapped
+/// the whole body would make every row as tall as its message.
+const COMMS_PREVIEW_CHARS: usize = 74;
+
+fn comms_preview(content: &str) -> String {
+    let first = content.lines().next().unwrap_or("").trim();
+    let mut out: String = first.chars().take(COMMS_PREVIEW_CHARS).collect();
+    if first.chars().count() > COMMS_PREVIEW_CHARS {
+        out.push('\u{2026}');
+    }
+    if out.is_empty() {
+        out.push('\u{2014}');
+    }
+    out
+}
+
+/// The CCs the chain obliges for a set of TO targets, in chain order.
+///
+/// **The send's own rule, computed before the send.** Minos refuses a telegram
+/// that omits a post its chain passes through ("A Telegram message is copied
+/// at every post its chain passes through"), and this is the list that refusal
+/// names. The union is over `to` only — a chain is a path to a POST, so a
+/// co-addressee obliges nothing — and a post already in `to` is not a CC of
+/// itself.
+fn chain_must_cc(address: &crate::backend::MsgAddressing, to: &[i64]) -> Vec<i64> {
+    let mut out: Vec<i64> = Vec::new();
+    for id in to {
+        let Some(person) = address.addressees.iter().find(|a| a.user_id == *id) else {
+            continue;
+        };
+        for cc in &person.required_cc {
+            if to.contains(&cc.user_id) || out.contains(&cc.user_id) {
+                continue;
+            }
+            out.push(cc.user_id);
+        }
+    }
+    out
+}
+
+/// The chain's route to one target, as labels: where it comes from, the posts
+/// it passes through, and the target.
+///
+/// **One row, not a diagram.** The route is a path between POSTS, and the
+/// posts the chain copies are the middle of it — so the operator reads the
+/// message travel from its origin to its addressee, which is the fact the
+/// picker exists to state.
+fn chain_route(address: &crate::backend::MsgAddressing, target: i64) -> Vec<String> {
+    let mut route: Vec<String> = Vec::new();
+    if let Some(origin) = &address.origin {
+        route.push(origin.name.clone());
+    }
+    let Some(person) = address.addressees.iter().find(|a| a.user_id == target) else {
+        route.push(format!("user {target}"));
+        return route;
+    };
+    for cc in &person.required_cc {
+        route.push(post_label(cc));
+    }
+    route.push(post_label(person));
+    route
+}
+
+/// One person as the chain names them: what the net calls them, and the post
+/// behind it.
+///
+/// A call sign is the identity the exercise runs on — two people may hold the
+/// same name, and only one answers to `ALPHA-1` — so it leads. A person
+/// without one, or without a post, still gets a label rather than a blank.
+fn post_label(person: &crate::backend::MsgAddressee) -> String {
+    let name = if person.call_sign.trim().is_empty() {
+        person
+            .post
+            .as_ref()
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| format!("user {}", person.user_id))
+    } else {
+        person.call_sign.clone()
+    };
+    match &person.post {
+        Some(post) if !post.name.is_empty() => format!("{name} \u{00b7} {}", post.name),
+        _ => name,
+    }
+}
+
 /// The receipt a row shows, if it shows one at all.
 ///
 /// `None` means the message carries NO receipt: a broadcast, or a message
@@ -39261,6 +40569,48 @@ fn comms_chip(label: &str, ink: Rgba) -> impl IntoElement {
         .border(px(1.0))
         .border_color(rgba(ink))
         .child(tracked(label, view::LABEL_PT, ink))
+}
+
+/// One ruled row of a despatch sheet: the form's label on the left, its
+/// value on the right.
+///
+/// The label column is FIXED so the values line up down the sheet — a form
+/// whose values start at their own x is a form nobody can scan.
+fn memo_row(label: &str, value: &str) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(8.0))
+        .px(px(8.0))
+        .py(px(3.0))
+        .border_b(px(1.0))
+        .border_color(rgba(HAIRLINE_SLATE))
+        .child(
+            div()
+                .w(px(58.0))
+                .flex_shrink_0()
+                .child(kit::mono_caps(label.to_string(), view::LABEL_PT, CUT_GREY)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(view::FACE_HUMAN)
+                .text_size(px(view::pt(view::DENSE_PT)))
+                .text_color(rgba(MAP_INK))
+                .child(value.to_string()),
+        )
+}
+
+/// A CC the CHAIN obliges, drawn as a locked fact rather than a choice.
+///
+/// The dashed edge is the console's own mark for a rule that is not the
+/// operator's to move (`kit::tag`), and there is no press handler: a telegram
+/// that drops one of these is refused at send, so offering the removal would
+/// be offering a refusal.
+fn comms_locked_chip(label: &str) -> impl IntoElement {
+    kit::tag(label.to_string(), CUT_GREY, true)
 }
 
 /// A chip carrying a VALUE rather than a label.
@@ -40508,8 +41858,17 @@ pub struct SessionView {
     /// The scenario roles THIS game has issued: the only legal
     /// `id_assumed_role`, and a judge's telegram needs one.
     pub msg_roles: Vec<crate::backend::ScenarioRole>,
-    /// The roster, as the audience picker offers it.
+    /// The roster, as the audience picker offers it. **Not** the chain: it
+    /// names people, not posts, so it is the right list for ADMINISTRATIVE
+    /// mail (which walks no chain) and the wrong one for a telegram — the
+    /// chain read answers that, and it is asked on demand.
     pub msg_audience: Vec<AudienceSeat>,
+    /// Whether this seat runs the exercise by the SERVER's rule
+    /// (`is_judge_side || may transition`), read from the role's matrix.
+    /// `None` is "not knowable", never "no": the matrix is the
+    /// administrator's read, and the shell falls back to its role-name
+    /// reading rather than treating a refused read as a denial.
+    pub runs_exercise: Option<bool>,
     /// The exercise's step and its assumed time, when the server can stamp
     /// one. `None` when the clock has no anchor — a real state, not a gap.
     pub step: Option<StepView>,
@@ -41592,6 +42951,19 @@ pub enum ToBinary {
     /// `TERBUKA` may be a broadcast"). The composer collects them and the
     /// shell checks them; the binary sends them.
     SendMessage { draft: MsgDraftForm },
+    /// Where a telegram would come from, and who it may reach: the chain,
+    /// asked for the node the draft speaks from.
+    ///
+    /// **The composer's audience comes from THIS, not from the roster.** A
+    /// roster names people and never the post they hold, so a picker built
+    /// from it offers recipients the send refuses; the server's answer names
+    /// the posts, the call signs, the copies the chain obliges and the posts
+    /// it cannot reach. `node` is `Some` only for a persona — a staff caller
+    /// always reads as one, and the server refuses the read without it.
+    ///
+    /// A READ, so it answers on its own feed rather than as a write's
+    /// re-read: nothing was written and no draft may be re-seeded by it.
+    ReadAddressing { node: Option<i64> },
     /// Re-read the inbox, on the surface's own verb.
     ///
     /// The tab strip filters what the console already holds, so this is
@@ -42458,6 +43830,15 @@ pub type EmbarkedFeed = std::boxed::Box<
         + 'static,
 >;
 
+/// The chain read: the node it was asked with, and the answer or the
+/// server's sentence. The node rides BACK so an answer that overtakes a newer
+/// choice is dropped rather than installed as the wrong origin.
+pub type AddressingFeed = std::boxed::Box<
+    dyn FnMut() -> Option<(Option<i64>, Result<crate::backend::MsgAddressing, String>)>
+        + Send
+        + 'static,
+>;
+
 /// What the fleet register says one hull carries, drained like the other
 /// feeds. The hull rides the answer back for the same reason the embarked
 /// read does: a slow answer must be filed under the hull that was asked
@@ -42519,6 +43900,7 @@ impl Default for SessionView {
             msg_degrees: Vec::new(),
             msg_roles: Vec::new(),
             msg_audience: Vec::new(),
+            runs_exercise: None,
             step: None,
             step_orders: Vec::new(),
             people: Vec::new(),
@@ -42879,25 +44261,50 @@ pub struct MessageView {
     /// The marking's printed name ("Terbuka", "Rahasia", …).
     pub class_label: String,
     /// Who the server showed: an assumed role's name where one was
-    /// claimed, else the real author's name.
+    /// claimed, else the real author's name. The list and the band read
+    /// this; the memo's FROM row separates the two below.
     pub sender: String,
+    /// The identity claimed, when the sender spoke as one. The memo prints
+    /// it with an `ASSUMED` mark rather than passing it off as a person.
+    pub assumed_role: Option<String>,
     /// The real author's id, where the caller is entitled to it. `None`
     /// for a message sent under a role — the server omits the author
     /// there, and the console must not guess it back.
     pub author_id: Option<i64>,
+    /// The real author's name, on the same entitlement.
+    pub author_name: Option<String>,
     /// The sender spoke AS a scenario role. The server never reveals the
     /// author in that case, so the console never shows one either.
     pub assumed: bool,
     /// No recipient list: the message went to the whole exercise.
     pub broadcast: bool,
     pub content: String,
-    /// The server's timestamp, whole.
+    /// CALLSIGN, SENDING NOTE, GROUP, PER and NUMBER — the paper form's own
+    /// boxes. The server stores and returns all five; a console that drops
+    /// them draws a message the sender did not write.
+    pub callsign: String,
+    pub sending_note: String,
+    pub group_name: String,
+    pub per: String,
+    pub registration_number: String,
+    /// When the message was written, as the server stamps it (RFC3339).
     pub at: String,
+    /// Where it sits on the SCENARIO clock. The two diverge while the clock
+    /// is paused, and the memo prints this one as the date of the despatch.
+    pub assumed_at: String,
+    /// The author withdrew it: still visible to the sender, the Game Master
+    /// and the Judges, and badged rather than hidden (A7).
+    pub sender_deleted_at: Option<String>,
     /// The degree's name (BIASA, SEGERA, …) — the urgency the sender
     /// marked it with.
     pub degree: String,
     /// The administrative message this one answers.
     pub reply_to: Option<i64>,
+    /// THIS projection came from a SOCKET EVENT, which is a reduced shape:
+    /// no assumed-role id, no author name, no form boxes and no per-recipient
+    /// receipts. The memo re-reads the message before it claims a header it
+    /// does not have.
+    pub partial: bool,
     /// THIS caller is a named recipient. The server's `only_mine` filter
     /// means exactly this, and it is computed here from the recipient
     /// list rather than paid for as another read.
@@ -42916,9 +44323,14 @@ pub struct MsgRecipientView {
     pub user_id: i64,
     /// `to` or `cc`.
     pub kind: String,
-    /// The name the roster gives them, when the console knows it.
+    /// The name the roster gives them, when the console knows it. Empty is a
+    /// real state — a commander cannot read the roster — and the memo says
+    /// `user <id>` rather than drawing a nameless row.
     pub name: String,
     pub read_at: Option<String>,
+    /// This addressee hid their own copy. The sender sees the badge; nobody
+    /// else does.
+    pub deleted: bool,
 }
 
 /// The two kinds of message the server has, and the two markings it
@@ -43227,6 +44639,29 @@ impl AudienceTarget {
     }
 }
 
+/// The server's answer to "where would my telegram come from, and who may it
+/// reach", plus the state of the read that asked it.
+///
+/// **The one source the composer's audience is built from.** The roster does
+/// not say who holds a command post, so a picker built from it offers
+/// recipients the send refuses; this does, with the call signs the net uses
+/// and the CCs the chain obliges. `node` is the key the answer was asked
+/// with: the node CHOOSES the origin, so an answer that lands after the
+/// operator has changed their mind is dropped rather than installed.
+#[derive(Clone, Debug, Default)]
+pub struct MsgAddressState {
+    /// The node the draft speaks from, as the read was asked. `None` is a
+    /// commander speaking from the post they hold.
+    pub node: Option<i64>,
+    pub data: Option<crate::backend::MsgAddressing>,
+    /// The read failed, and the server's sentence. A failed read is never
+    /// drawn as an empty chain — the ADR-0022 rule.
+    pub error: Option<String>,
+    /// A read is in the air. The composer says so rather than showing the
+    /// previous answer as if it were this one's.
+    pub busy: bool,
+}
+
 /// A message being composed, as the comms surface edits it.
 ///
 /// The shell's own shape, and not the backend's: the console's composer
@@ -43251,6 +44686,21 @@ pub struct MsgDraftForm {
     pub hierarchy_node: Option<i64>,
     /// The administrative message this one answers.
     pub reply_to: Option<i64>,
+    /// THE FORM'S OWN BOXES, as the operator typed them. The concept marks
+    /// all five "?" and Minos keeps them as free text, so they are boxes on
+    /// the dispatch form rather than enums — and they travel on the send, or
+    /// a message sent from this console is the one record with no number on
+    /// it.
+    pub callsign: String,
+    /// `Instr. Mengirim`: the author's own note about the dispatch.
+    pub sending_note: String,
+    /// The unit or group the message speaks for.
+    pub group_name: String,
+    /// The "per" line the paper form carries.
+    pub per: String,
+    /// `Nomor`: manual input, never auto-numbered — Minos has no sequence and
+    /// the concept leaves the value TBD.
+    pub registration_number: String,
 }
 
 /// The exercise's step, as the step panel shows it: what is being played, and
@@ -45169,6 +46619,9 @@ pub fn run_replay(dir: String, burst_ms: u64, looping: bool) {
         std::boxed::Box::new(|| None),
         std::boxed::Box::new(|| None),
         std::boxed::Box::new(|| None),
+        // The chain read has no room behind it either: a replay holds no
+        // composer.
+        std::boxed::Box::new(|| None),
         // The replay has no room behind it: a PNG directory is not a
         // preparation card.
         std::boxed::Box::new(|| None),
@@ -45203,6 +46656,7 @@ pub fn run(
     mut review_write_feed: ReviewWriteFeed,
     mut clock_feed: ClockFeed,
     mut embarked_feed: EmbarkedFeed,
+    mut addressing_feed: AddressingFeed,
     mut register_carries_feed: RegisterCarriesFeed,
     mut runs_exercise_feed: RunsExerciseFeed,
     mut embark_write_feed: EmbarkWriteFeed,
@@ -45374,6 +46828,7 @@ pub fn run(
             let review_write_drain = entity.clone();
             let clock_drain = entity.clone();
             let embarked_drain = entity.clone();
+            let addressing_drain = entity.clone();
             let register_carries_drain = entity.clone();
             let runs_exercise_drain = entity.clone();
             let embark_write_drain = entity.clone();
@@ -45683,6 +47138,19 @@ pub fn run(
                         let _ = cx.update(|app| {
                             embarked_drain.update(app, |root: &mut IslandDemo, cx| {
                                 root.apply_embarked(outcome);
+                                cx.notify();
+                            })
+                        });
+                    }
+                    // WHERE A TELEGRAM WOULD COME FROM, AND WHO IT MAY GO
+                    // TO. The answer is filed under the node it was asked
+                    // with: the node chooses the origin, so an answer that
+                    // lands after the operator changed their mind is dropped
+                    // rather than installed as another post's reach.
+                    if let Some((node, outcome)) = addressing_feed() {
+                        let _ = cx.update(|app| {
+                            addressing_drain.update(app, |root: &mut IslandDemo, cx| {
+                                root.apply_addressing(node, outcome);
                                 cx.notify();
                             })
                         });
@@ -56742,6 +58210,263 @@ mod tests {
         assert_eq!(sentence, "No broadcasts in this exercise.");
     }
 
+    /// A chain as the server publishes it: an origin, two reachable posts that
+    /// share two copies, one that is adjacent, and a post it cannot reach.
+    fn addressing_fixture() -> crate::backend::MsgAddressing {
+        let post = |kind: &str, id: i64, name: &str| crate::backend::MsgPost {
+            kind: kind.to_string(),
+            id,
+            name: name.to_string(),
+        };
+        let copies = vec![
+            crate::backend::MsgAddressee {
+                user_id: 12,
+                call_sign: "OSCAR-9".to_string(),
+                post: Some(post("node", 2, "Koarmada")),
+                required_cc: Vec::new(),
+            },
+            crate::backend::MsgAddressee {
+                user_id: 13,
+                call_sign: "OSCAR-2".to_string(),
+                post: Some(post("node", 4, "Markas")),
+                required_cc: Vec::new(),
+            },
+        ];
+        crate::backend::MsgAddressing {
+            origin: Some(post("hull", 6, "KRI Alpha")),
+            addressees: vec![
+                crate::backend::MsgAddressee {
+                    user_id: 21,
+                    call_sign: "BRAVO-1".to_string(),
+                    post: Some(post("node", 3, "Gugus Tempur")),
+                    required_cc: copies.clone(),
+                },
+                crate::backend::MsgAddressee {
+                    user_id: 22,
+                    call_sign: "BRAVO-2".to_string(),
+                    post: Some(post("node", 5, "Satgas B")),
+                    required_cc: copies,
+                },
+                crate::backend::MsgAddressee {
+                    user_id: 30,
+                    call_sign: "CHARLIE-1".to_string(),
+                    post: Some(post("node", 6, "Satgas C")),
+                    required_cc: Vec::new(),
+                },
+            ],
+            blocked: vec![crate::backend::MsgBlockedPost {
+                post: Some(post("node", 7, "Gugus Udara")),
+                reason: "uncommanded".to_string(),
+                detail: "Appoint a commander, or move the force out from under it.".to_string(),
+            }],
+        }
+    }
+
+    /// The despatch sheet prints the form's own date, keeps the body's
+    /// paragraphs, and previews a message in one line.
+    ///
+    /// The date is the concept's `DD/MM/YYYY HH:mm:ss`; a stamp the console
+    /// cannot read is printed AS READ, because a blank date would be the
+    /// console claiming the message has none.
+    #[test]
+    fn the_despatch_sheet_prints_the_form_s_own_date_and_paragraphs() {
+        assert_eq!(
+            memo_stamp("2026-10-21T14:03:22+07:00"),
+            "21/10/2026 14:03:22"
+        );
+        assert_eq!(memo_stamp("2026-10-21T14:03:22Z"), "21/10/2026 14:03:22");
+        assert_eq!(
+            memo_stamp("2026-10-21 14:03:22.123+00:00"),
+            "21/10/2026 14:03:22"
+        );
+        assert_eq!(memo_stamp(""), "");
+        assert_eq!(memo_stamp("soon"), "soon");
+
+        // A paragraph break is the sender's, and the sheet keeps it.
+        assert_eq!(memo_lines("a\n\nb"), vec!["a", "", "b"]);
+        assert_eq!(memo_lines(""), vec![""]);
+
+        assert_eq!(comms_preview("first line\nsecond"), "first line");
+        assert_eq!(comms_preview("  padded  "), "padded");
+        assert_eq!(comms_preview(""), "\u{2014}");
+        let long = "x".repeat(COMMS_PREVIEW_CHARS + 2);
+        assert!(comms_preview(&long).ends_with('\u{2026}'));
+    }
+
+    /// The copies a chain obliges are computed from the TO list alone, in chain
+    /// order, deduped — and a post already addressed is never copied to
+    /// itself.
+    #[test]
+    fn the_chain_obliges_the_copies_the_send_will_demand() {
+        let address = addressing_fixture();
+        assert_eq!(chain_must_cc(&address, &[]), Vec::<i64>::new());
+        assert_eq!(chain_must_cc(&address, &[21]), vec![12, 13]);
+        // Two targets whose chains share posts copy each of them once.
+        assert_eq!(chain_must_cc(&address, &[21, 22]), vec![12, 13]);
+        // An adjacent target obliges nothing.
+        assert_eq!(chain_must_cc(&address, &[30]), Vec::<i64>::new());
+        // A target the chain does not know is not a panic and not a copy.
+        assert_eq!(chain_must_cc(&address, &[999]), Vec::<i64>::new());
+
+        // The route reads from where the message comes from, through the
+        // posts it passes, to the post it is for.
+        assert_eq!(
+            chain_route(&address, 21),
+            vec![
+                "KRI Alpha".to_string(),
+                "OSCAR-9 \u{00b7} Koarmada".to_string(),
+                "OSCAR-2 \u{00b7} Markas".to_string(),
+                "BRAVO-1 \u{00b7} Gugus Tempur".to_string(),
+            ]
+        );
+        assert_eq!(
+            chain_route(&address, 30),
+            vec!["KRI Alpha".to_string(), "CHARLIE-1 \u{00b7} Satgas C".to_string()]
+        );
+    }
+
+    /// The chain's copies are LOCKED in the draft and the operator's own are
+    /// not, and a post on the chain cannot be addressed as a target — the
+    /// server refuses one person in `to` and `cc` at once.
+    #[gpui::test]
+    fn the_chain_s_copies_are_locked_and_the_operator_s_are_not(cx: &mut gpui::TestAppContext) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session = SessionView {
+            execution: true,
+            me: 2,
+            runs_exercise: Some(false),
+            people: vec![PersonView {
+                id: 2,
+                name: "Commander".to_string(),
+                call_sign: "ALPHA-1".to_string(),
+                role: "Commando".to_string(),
+                role_id: 3,
+                judge: false,
+                ready: true,
+                present: true,
+            }],
+            ..SessionView::default()
+        };
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut demo = IslandDemo::new(fixture_roster(), 8, 0, session, tx);
+            demo.msg_draft.kind = CommsKind::Telegram;
+            demo.msg_address = MsgAddressState {
+                node: None,
+                data: Some(addressing_fixture()),
+                error: None,
+                busy: false,
+            };
+            demo
+        });
+
+        // Picking the far post adds the copies its chain obliges.
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| demo.toggle_audience(21, cx))
+        });
+        cx.update(|_window, app| {
+            let demo = view.read(app);
+            assert_eq!(demo.msg_draft.to, vec![21]);
+            assert_eq!(demo.msg_draft.cc, vec![12, 13], "the chain's copies");
+            assert_eq!(demo.required_cc(), vec![12, 13]);
+        });
+
+        // A required copy cannot be removed: it is the chain's, not the
+        // operator's. The pick lands on CC, which is where the chip is.
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| {
+                demo.msg_audience_target = AudienceTarget::Cc;
+                demo.toggle_audience(12, cx);
+            })
+        });
+        cx.update(|_window, app| {
+            let demo = view.read(app);
+            assert_eq!(demo.msg_draft.cc, vec![12, 13], "the copy stands");
+        });
+
+        // Nor can it be ADDRESSED: one person cannot be in `to` and `cc`.
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| {
+                demo.msg_audience_target = AudienceTarget::To;
+                demo.toggle_audience(12, cx);
+            })
+        });
+        cx.update(|_window, app| {
+            let demo = view.read(app);
+            assert_eq!(demo.msg_draft.to, vec![21], "the middle is copied, never addressed");
+        });
+
+        // An EXTRA copy is the operator's, and is removed by the same press.
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| {
+                demo.toggle_audience(30, cx);
+            })
+        });
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| demo.toggle_audience(30, cx));
+        });
+        cx.update(|_window, app| {
+            let demo = view.read(app);
+            assert!(!demo.msg_draft.to.contains(&30), "an extra address comes out");
+            assert_eq!(demo.msg_draft.cc, vec![12, 13], "and the chain's copies stay");
+        });
+    }
+
+    /// Staff is the SERVER's rule — `is_judge_side || may transition` — and the
+    /// roster flag alone hid ADMIN and the persona picker from a Game Master
+    /// seat, which Minos seeds with `is_judge_side: false`.
+    #[gpui::test]
+    fn a_game_master_is_staff_by_the_grant_not_the_roster_flag(cx: &mut gpui::TestAppContext) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session = SessionView {
+            execution: true,
+            me: 2,
+            people: vec![PersonView {
+                id: 2,
+                name: "Penyelenggara".to_string(),
+                call_sign: "OSCAR-1".to_string(),
+                role: "Penyelenggara".to_string(),
+                role_id: 2,
+                judge: false,
+                ready: true,
+                present: true,
+            }],
+            ..SessionView::default()
+        };
+        let (view, cx) =
+            cx.add_window_view(|_, _| IslandDemo::new(fixture_roster(), 8, 0, session, tx));
+
+        // The grant is the server's answer and it wins outright.
+        cx.update(|_window, app| view.update(app, |demo, _| demo.session.runs_exercise = Some(true)));
+        assert!(cx.update(|_window, app| view.read(app).comms_is_staff()));
+
+        // A refused grant with no role reading is NOT staff: a refusal is not
+        // permission.
+        cx.update(|_window, app| {
+            view.update(app, |demo, _| {
+                demo.session.runs_exercise = Some(false);
+                demo.session.people[0].role = "Commando".to_string();
+            })
+        });
+        assert!(!cx.update(|_window, app| view.read(app).comms_is_staff()));
+
+        // An unknowable grant falls back to the role the exercise names as the
+        // one that runs it — the console's existing reading, and the reason a
+        // Game Master is not locked out.
+        cx.update(|_window, app| {
+            view.update(app, |demo, _| {
+                demo.session.runs_exercise = None;
+                demo.session.people[0].role = "Penyelenggara".to_string();
+            })
+        });
+        assert!(cx.update(|_window, app| view.read(app).comms_is_staff()));
+
+        // And a commander is never staff, however unknowable the grant is.
+        cx.update(|_window, app| {
+            view.update(app, |demo, _| demo.session.people[0].role = "Commando".to_string())
+        });
+        assert!(!cx.update(|_window, app| view.read(app).comms_is_staff()));
+    }
+
     /// And it is SILENT outside execution — the rule the server enforces,
     /// checked before the write rather than after the refusal — and silent
     /// on a blank row in execution, in the console's own sentence.
@@ -60945,6 +62670,7 @@ mod tests {
             to_me: false,
             recipients: Vec::new(),
             read_at: None,
+            ..MessageView::default()
         }];
         let projection = control_projection(&session, &[], &Default::default(), &Default::default())
             .expect("a projection");

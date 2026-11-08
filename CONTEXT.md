@@ -276,6 +276,26 @@ _Avoid_: read flag (that's the console's own unread bookkeeping), seen
 The scenario role a sender spoke AS. When a message carries one, the server withholds the real author — from everybody, the Game Master included — so the console shows the assumed identity alone and never guesses the author back.
 _Avoid_: alias, pen name, role (that's the seat)
 
+**Origin**:
+The command post a message would speak FROM, resolved by the server rather than chosen by the console: the task-organisation node a persona names, or the post a commander holds. A seat that holds no post has no origin and cannot send a telegram at all.
+_Avoid_: sender (that's the person), source (that's a Fix's provenance)
+
+**Chain**:
+The command path a Telegram travels: from the origin post up to the lowest common ancestor of the two posts and back down to the addressee's post. The posts strictly between are the copies the send must carry. An administrative message walks no chain — it is a conversation between staff, not an order.
+_Avoid_: route (that's a Track's), path, tree (that's the whole task organisation)
+
+**Required copy**:
+A post on the chain between the origin and an addressee, whose commander must be in CC. A Telegram that omits one is refused by the server in the chain's own words. The console adds these for the operator and does not offer to remove them.
+_Avoid_: required CC (that's the wire's field), auto-CC
+
+**Sheet**:
+One message as the console prints it: the marking on its edge, the ruled header block (from, to, CC, date, degree and the form's own boxes), the body with its paragraphs, the signature and the receipts. The paper form the server models — not a chat bubble and not a mailbox card.
+_Avoid_: card, bubble, dispatch (that is the ACT of composing one)
+
+**Dispatch**:
+The act of composing and sending one message: the envelope (kind, marking, degree, audience, identity) and the body. The composer is the dispatch form.
+_Avoid_: despatch (for a message itself), send (that's the press)
+
 ## Creation
 
 The flow that makes a game or a Saved Scenario: the landing, one draft, six
