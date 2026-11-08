@@ -151,6 +151,34 @@ fn main() {
     let cache =
         tfg::map_render::prepare_runtime_cache(&paths.map_cache).expect("map cache prepared");
 
+    // THE CHART THIS MACHINE DRAWS UNDER THE FIXES, read BEFORE the map
+    // thread exists: the first style the renderer loads IS the ground, and a
+    // swap after the first frame would flash the standard map on every
+    // launch. `settings.json` names it; `TFG_GROUND` seeds one for a capture.
+    let settings = tfg::settings::Settings::load(&paths.settings);
+    let grounds = tfg::ground::GroundRecord::list(&paths.grounds_dir);
+    let seed_ground = std::env::var("TFG_GROUND").ok();
+    let (active_ground, active_ground_dir) = open_ground(
+        &paths.grounds_dir,
+        &grounds,
+        settings.ground.as_deref(),
+        seed_ground.as_deref(),
+    );
+    let mut active_ground = active_ground;
+    let initial_ground = ground_style(active_ground.as_ref(), active_ground_dir.as_deref());
+    if !matches!(initial_ground, tfg::ground::GroundStyle::Custom { .. }) {
+        // The claim and the picture must agree: a chart whose file went
+        // missing draws the standard map, so the panel must not say otherwise.
+        active_ground = None;
+    }
+
+    // The ground's channels: one carries a chart TO the map thread, one
+    // carries a failed swap back, and one carries the panel's file answers.
+    let (ground_style_tx, ground_style_rx) = mpsc::channel::<tfg::ground::GroundStyle>();
+    let (map_notice_tx, map_notice_rx) = mpsc::channel::<String>();
+    let (ground_event_tx, ground_event_rx) = mpsc::channel::<tfg::ground::GroundEvent>();
+    let grounds_dir = paths.grounds_dir.clone();
+
     // The REAL map thread: the same spawn the egui console uses (U6). It
     // carries raw RGBA; the swizzle to BGRA happens on this side of the
     // handoff, which is the whole point of the seam.
@@ -163,6 +191,9 @@ fn main() {
             style: tfg::map_geometry::MAP_STYLE.to_string(),
             cache,
             jump_pump: tfg::map_geometry::JUMP_PUMP,
+            ground: initial_ground,
+            ground_rx: ground_style_rx,
+            notice_tx: map_notice_tx,
         });
 
     // THE OTHER MODE. A command center is a display, not a console: it holds
@@ -728,6 +759,12 @@ fn main() {
         // The game feed rides in too: the order's own answer is a position,
         // and the session the console holds is what the socket watches.
         let hold2 = hold.clone();
+        // The ground's write side: importing, saving and deleting are file
+        // work, and a ground swap is a message to the map thread. Both belong
+        // to this thread, never to the UI's.
+        let ground_style2 = ground_style_tx.clone();
+        let ground_event2 = ground_event_tx.clone();
+        let grounds_dir2 = grounds_dir.clone();
         let live_ctl2 = live_ctl.clone();
         let wire_ctl2 = wire_ctl_tx.clone();
         let live_event2 = live_event_tx.clone();
@@ -2269,6 +2306,105 @@ fn main() {
                             return;
                         }
                     }
+                    tfg::shell_gpui::ToBinary::ImportGround { path } => {
+                        // A picture becomes a ground: decoded (with its own
+                        // orientation), capped, re-encoded to PNG, and written
+                        // into a folder of its own. The corners come later —
+                        // an imported ground is a real state, and the panel
+                        // says so rather than inventing a georeference.
+                        let event = match tfg::ground::import_image(
+                            std::path::Path::new(&path),
+                            &grounds_dir2,
+                        ) {
+                            Ok(record) => {
+                                eprintln!(
+                                    "ground imported: {} ({}x{} from {})",
+                                    record.slug,
+                                    record.image_width,
+                                    record.image_height,
+                                    record.source_name
+                                );
+                                tfg::ground::GroundEvent::Record {
+                                    op: tfg::ground::GroundOp::Imported,
+                                    record: Some(record),
+                                }
+                            }
+                            Err(why) => tfg::ground::GroundEvent::Refused(why),
+                        };
+                        if ground_event2.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    tfg::shell_gpui::ToBinary::SaveGround { record } => {
+                        let event = match record.save(&grounds_dir2) {
+                            Ok(()) => {
+                                eprintln!("ground saved: {} ({})", record.slug, record.name);
+                                tfg::ground::GroundEvent::Record {
+                                    op: tfg::ground::GroundOp::Saved,
+                                    record: Some(record),
+                                }
+                            }
+                            Err(why) => tfg::ground::GroundEvent::Refused(why),
+                        };
+                        if ground_event2.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    tfg::shell_gpui::ToBinary::DeleteGround { slug } => {
+                        let event = match tfg::ground::GroundRecord::remove(&grounds_dir2, &slug) {
+                            Ok(()) => {
+                                eprintln!("ground removed: {slug}");
+                                tfg::ground::GroundEvent::Record {
+                                    op: tfg::ground::GroundOp::Deleted,
+                                    record: None,
+                                }
+                            }
+                            Err(why) => tfg::ground::GroundEvent::Refused(why),
+                        };
+                        if ground_event2.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    tfg::shell_gpui::ToBinary::SetGround { slug } => {
+                        // THE SWAP: the picture and the style, to the map
+                        // thread, which keeps its camera and its scene. A
+                        // failure here is the map thread's to report; a file
+                        // that cannot be read is this side's.
+                        let (record, dir) = match slug {
+                            Some(slug) => match tfg::ground::GroundRecord::load(
+                                &grounds_dir2,
+                                &slug,
+                            ) {
+                                Some(record) => {
+                                    let dir = grounds_dir2.join(&slug);
+                                    (Some(record), Some(dir))
+                                }
+                                None => (None, None),
+                            },
+                            None => (None, None),
+                        };
+                        let style = ground_style(record.as_ref(), dir.as_deref());
+                        let unreadable = record.is_some()
+                            && !matches!(style, tfg::ground::GroundStyle::Custom { .. });
+                        if unreadable {
+                            let _ = ground_event2.send(tfg::ground::GroundEvent::Refused(
+                                "that ground's picture could not be read \u{2014} the map \
+                                 still draws the last one"
+                                    .to_string(),
+                            ));
+                        } else {
+                            eprintln!(
+                                "ground: {}",
+                                record
+                                    .as_ref()
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| "standard chart".to_string())
+                            );
+                            if ground_style2.send(style).is_err() {
+                                return;
+                            }
+                        }
+                    }
                     tfg::shell_gpui::ToBinary::ReadAddressing { node } => {
                         // THE COMPOSER'S SPINE: where this seat's telegram
                         // would come from, which posts it may reach, what the
@@ -3281,6 +3417,19 @@ fn main() {
         std::boxed::Box::new(move || embarked_rx.try_recv().ok());
     let addressing_feed: tfg::shell_gpui::AddressingFeed =
         std::boxed::Box::new(move || addressing_rx.try_recv().ok());
+    // THE GROUND'S TWO SOURCES, ONE FEED: the panel's file answers, and the
+    // map thread's sentence when a swap could not be drawn. Both are the same
+    // question for the shell ("what happened to my chart"), so they share one
+    // drain rather than two that could overtake each other.
+    let ground_feed: tfg::shell_gpui::GroundFeed = std::boxed::Box::new(move || {
+        if let Ok(event) = ground_event_rx.try_recv() {
+            return Some(event);
+        }
+        map_notice_rx
+            .try_recv()
+            .ok()
+            .map(tfg::ground::GroundEvent::Refused)
+    });
     let register_carries_feed: tfg::shell_gpui::RegisterCarriesFeed =
         std::boxed::Box::new(move || register_carries_rx.try_recv().ok());
     let runs_exercise_feed: tfg::shell_gpui::RunsExerciseFeed =
@@ -3756,10 +3905,13 @@ fn main() {
         live_message_feed,
         control_feed,
         preparation_feed,
+        ground_feed,
         order_tx,
         roster,
         roster_total,
         initial_sessions,
+        grounds,
+        active_ground,
         session,
         fleet_tax,
         taxonomies,
@@ -3767,6 +3919,78 @@ fn main() {
         paths.scenario_library.clone(),
         Some(paths.settings.clone()),
     );
+}
+
+/// The chart this console opens on: the seeded folder, else the ground
+/// `settings.json` names, else the standard chart.
+///
+/// The record and the DIRECTORY travel together: a ground's slug is its folder
+/// name inside the store, but a seeded folder already knows what it is, and
+/// the picture is read from the directory the record came out of either way.
+fn open_ground(
+    grounds_dir: &std::path::Path,
+    grounds: &[tfg::ground::GroundRecord],
+    chosen: Option<&str>,
+    seeded: Option<&str>,
+) -> (Option<tfg::ground::GroundRecord>, Option<std::path::PathBuf>) {
+    if let Some(path) = seeded {
+        let path = std::path::PathBuf::from(path);
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+        };
+        match tfg::ground::GroundRecord::load_dir(&dir) {
+            Some(record) => return (Some(record), Some(dir)),
+            None => eprintln!(
+                "TFG_GROUND={}: no ground.json there \u{2014} the standard chart is used",
+                dir.display()
+            ),
+        }
+    }
+    let Some(slug) = chosen else {
+        return (None, None);
+    };
+    let Some(record) = grounds.iter().find(|g| g.slug == slug).cloned() else {
+        eprintln!(
+            "settings name ground {slug:?}, which is not on this machine; the standard chart is used"
+        );
+        return (None, None);
+    };
+    let dir = grounds_dir.join(&record.slug);
+    (Some(record), Some(dir))
+}
+
+/// The style for a ground, or the standard chart when it cannot be drawn.
+///
+/// A ground's picture is read from disk HERE rather than cached in the shell:
+/// it is a few megabytes, the map thread is the only consumer, and a copy in
+/// the UI's memory would be a second thing to keep in step with the file.
+fn ground_style(
+    record: Option<&tfg::ground::GroundRecord>,
+    dir: Option<&std::path::Path>,
+) -> tfg::ground::GroundStyle {
+    let (Some(record), Some(dir)) = (record, dir) else {
+        return tfg::ground::GroundStyle::Standard;
+    };
+    let Some(corners) = record.corners else {
+        eprintln!("ground {} is not calibrated; the standard chart is used", record.slug);
+        return tfg::ground::GroundStyle::Standard;
+    };
+    let path = tfg::ground::GroundRecord::image_in(dir);
+    match std::fs::read(&path) {
+        Ok(png) => tfg::ground::GroundStyle::Custom {
+            json: corners.style_json(&record.name),
+            png,
+        },
+        Err(e) => {
+            eprintln!(
+                "ground picture {} unreadable ({e}); the standard chart is used",
+                path.display()
+            );
+            tfg::ground::GroundStyle::Standard
+        }
+    }
 }
 
 /// Decode a unit picture, honouring the orientation its own metadata declares.
@@ -3786,17 +4010,9 @@ fn main() {
 /// A format without an orientation tag decodes exactly as before: PNG says
 /// `NoTransforms`, and so does a JPEG that carries none.
 fn decode_picture(bytes: &[u8]) -> Option<image::DynamicImage> {
-    use image::ImageDecoder as _;
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let mut decoder = reader.into_decoder().ok()?;
-    let orientation = decoder
-        .orientation()
-        .unwrap_or(image::metadata::Orientation::NoTransforms);
-    let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
-    img.apply_orientation(orientation);
-    Some(img)
+    // ONE DECODER for the whole console: a hull's photograph and a custom
+    // ground's imported chart are the same question about orientation.
+    tfg::picture::decode(bytes)
 }
 
 /// The camera centre that puts a hull on the map's VISIBLE centre.

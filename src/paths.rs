@@ -19,6 +19,11 @@ pub struct AppPaths {
     pub map_cache: PathBuf,
     pub log_dir: PathBuf,
     pub initial_log: PathBuf,
+    /// The custom GROUNDS: the operator's own charts, one directory each
+    /// (`image.png` + `ground.json`). Local by design — Minos has no map to
+    /// keep them in, and the georeference is a property of this display — so
+    /// they live beside the settings, which choose between them.
+    pub grounds_dir: PathBuf,
     /// The saved-scenario library: the operator's own scenarios, kept across
     /// games. It lives beside the local store because it is the same kind of
     /// thing — this machine's own record — and Minos has no catalog of
@@ -49,10 +54,15 @@ impl AppPaths {
             .map_err(|e| format!("log directory unavailable ({}): {e}", log_dir.display()))?;
         std::fs::create_dir_all(&map_dir)
             .map_err(|e| format!("map directory unavailable ({}): {e}", map_dir.display()))?;
+        let grounds_dir = map_dir.join("grounds");
+        std::fs::create_dir_all(&grounds_dir).map_err(|e| {
+            format!("grounds directory unavailable ({}): {e}", grounds_dir.display())
+        })?;
         Ok(Self {
             local_db: data_dir.join("tfg-local.db"),
             last_user: data_dir.join("tfg-last-user"),
             map_cache: map_dir.join("tfg-tiles-cache.sqlite"),
+            grounds_dir,
             initial_log: log_dir.join("tfg-session-log.jsonl"),
             scenario_library: data_dir.join("scenarios.json"),
             settings: data_dir.join("settings.json"),

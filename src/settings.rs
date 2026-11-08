@@ -40,6 +40,15 @@ pub struct Settings {
     /// scale this build no longer offers lands on the closest one it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_scale: Option<f32>,
+
+    /// The CUSTOM GROUND this console draws under the fixes, by its slug.
+    ///
+    /// Absent is the standard chart — the ordinary state, and what a machine
+    /// that never imported a picture has. The choice lives here rather than in
+    /// the exercise because it is this machine's presentation: nothing about
+    /// it is sent to Minos, and a chart is not a fact about a game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground: Option<String>,
 }
 
 impl Settings {
@@ -105,7 +114,10 @@ mod tests {
     #[test]
     fn the_size_survives_a_launch() {
         let path = temp_path("size.json");
-        let settings = Settings { text_scale: Some(1.3) };
+        let settings = Settings {
+            text_scale: Some(1.3),
+            ..Settings::default()
+        };
         settings.save(&path).expect("the settings are written");
         assert_eq!(Settings::load(&path), settings);
         let _ = std::fs::remove_file(&path);
@@ -124,7 +136,10 @@ mod tests {
     #[test]
     fn the_write_leaves_no_half_file_behind() {
         let path = temp_path("atomic.json");
-        let settings = Settings { text_scale: Some(1.15) };
+        let settings = Settings {
+            text_scale: Some(1.15),
+            ..Settings::default()
+        };
         settings.save(&path).expect("the settings are written");
         // The temp file is GONE — it was renamed over the real one.
         assert!(

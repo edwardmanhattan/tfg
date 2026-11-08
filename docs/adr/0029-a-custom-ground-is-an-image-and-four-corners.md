@@ -1,0 +1,143 @@
+# ADR-0029: A custom ground is an image and four corners
+
+The console's map has always been somebody else's chart: an openfreemap style
+over Web Mercator. An exercise is often run on a chart the operator already
+has — a printed nautical chart, a planning sketch, a scan — and the operator's
+first act with it is to read their own picture. There was no way to put one
+under the fixes.
+
+This ADR adds one: a **custom ground**, which is a local image plus the four
+corners that place it on the earth. Nothing about it is sent to Minos; §2 says
+why, and it is not a shortcut.
+
+## Status
+
+Accepted. Slices 1–5 are built (geometry, storage and import, the map thread's
+swap, the GROUND card, and the camera's ground clamp). One capture is owed; see
+Verified.
+
+## Context
+
+- Minos stores and moves hulls in **latitude and longitude only**, and computes
+  their legs with a rhumb-line formula in metres (`docs/movement-formula.md` in
+  the Minos source). There is **no map, chart or projection anywhere in the
+  backend**, and no route that takes one — checked against the whole API list
+  and `internal/models`.
+- The console's camera is Web Mercator, and every screen-space fact derives
+  from it in `src/map_geometry.rs`: `project_mercator`, `unproject_mercator`,
+  `meters_per_pixel`, `place_frame`. Markers, hit tests, click-to-place and the
+  true-scale hull footprint all go through those.
+- The map is a MapLibre Native scene on its own thread, rebuilt when the pixel
+  size changes (`src/map_render.rs::LiveMap`, `src/shell_threads.rs`). The
+  vendored crate can load a style from JSON and can be given a `FileSource` for
+  the `asset://` scheme — registered once per process, **before the first
+  renderer is built**.
+- The console has `image` and one EXIF-aware decoder; it has no file dialog and
+  no dialog crate, but GPUI delivers operating-system file drops as a drag
+  whose payload is `ExternalPaths`.
+
+## Decision
+
+### The camera stays Mercator; only the picture under it changes
+
+A custom ground is a runtime **style JSON**: a `background` layer in the
+console's night under one `raster` layer over an **`image` source** whose
+`coordinates` are the four corners as `[lon, lat]`. The camera, the gestures,
+the hit tests, the LOD ladder and the control plane's camera are untouched. A
+second geometry engine would be a second truth about where a hull is.
+
+The image is served from memory: an `asset://` `FileSource` registered at the
+top of the map thread answers whatever the current chart's bytes are. A swap
+replaces the **bytes** and then loads the new style, so no style can ask for a
+picture that is not there.
+
+### Four corners, in image order, typed
+
+`top-left`, `top-right`, `bottom-right`, `bottom-left` — the same order the
+style takes and the order the form asks for, so a corner is never named one
+thing on screen and another on the wire. Each is a latitude and a longitude in
+decimal degrees, read off the chart's own graticule.
+
+**Typed, not dragged.** The console's record of absolutely-positioned overlays
+(`map_chrome`'s disabled state) says an overlay that paints its children is a
+separate fight; a drag-handle editor is a follow-up once that is settled.
+
+### The corners are checked, and the check is arithmetic
+
+A `parallelogram` in Mercator x/y places the picture **exactly** — any
+axis-aligned or rotated rectangle is one — because an image source draws its
+quad as a textured mesh. A keystoned set (a chart photographed at an angle) is
+approximate, and the console says by how much, in metres at the centre, rather
+than pretending. Refused outright: a value out of range, a quad that encloses
+no ground, a quad whose corners cross, and one that spans the antimeridian.
+
+### The camera is held on the chart
+
+`move_camera` is the one funnel every camera change passes through — a pan, a
+wheel, a step, a jump, a remote command — so the ground's floor and bounds are
+enforced once: the zoom cannot go below the one that covers the frame, and the
+centre cannot leave the chart's bounding box. Opening a chart, and USEing one,
+go to the **cover zoom centred on the chart**: a 2-degree chart at the
+console's own z11 is three grid lines and no picture.
+
+### A ground is this machine's, and it lives here
+
+`data_dir/maps/grounds/<slug>/` holds `image.png` and `ground.json`;
+`settings.json` names the one in force. The panel imports a picture (dropped or
+typed), reads its own orientation, holds it to the caps (40 MB, 40 MP, long edge
+8192 — a bigger scan is downscaled, not refused), re-encodes PNG, and writes an
+**uncalibrated** record: a picture with no corners is a real state, and it is
+not drawable.
+
+### The wall keeps the standard chart
+
+A command center on another machine has no chart in its store, and publishing
+one over the control plane is a separate decision (the projection carries state
+and pictures, not cartography). Recorded as a follow-up.
+
+## Consequences
+
+- **An operator can run an exercise on their own chart**, and the hulls, the
+  symbols, the true-scale footprints and the click-to-place all land on it.
+- **Distances are unchanged**: they are computed in lat/lon, never from pixels.
+  The corners change where a fix is DRAWN and what lat/lon a click produces —
+  which is exactly why they have to be right.
+- **A custom ground needs no tiles, no network and no style URL.** The seeded
+  tile cache stays for the standard chart; a chart-only console never touches
+  it.
+- **A keystoned chart is warned about, never hidden** — and a picture that is
+  not the world says so in the band, beside the zoom.
+- **One process-wide asset slot.** Two grounds cannot be drawn at once (there is
+  one map), and the slot is what makes a swap a byte-copy rather than a
+  re-registration MapLibre would ignore.
+- **The panel's text fields are typed coordinates**: a half-typed corner is a
+  sentence on SAVE, never a zero at the Gulf of Guinea.
+
+## Verified
+
+- `cargo test --lib ground::` — the geometry: an exact rectangle and a turned
+  one, a keystoned quad with its error in metres, the four refusals, the
+  pixel/latlon round trip, the extent and image resolution, the cover zoom and
+  the centre clamp, the style's corner order, the store's round trip, and an
+  import that writes an uncalibrated record and skips a file that is not an
+  image.
+- **The spike** (`cargo run --example ground_spike`), which settles the two bets
+  the design rests on: MapLibre draws a picture served from memory, and **its
+  warp agrees with `project_mercator` to 0.60 px** — a dot painted at a known
+  image pixel lands within two thirds of a pixel of where the console projects
+  its latitude and longitude, and all four quadrant colours are exact. It also
+  proves the **live swap**: standard chart → custom ground → standard chart, in
+  one scene, with the camera kept.
+- **Captured** with the harness against a seeded fixture chart
+  (`TFG_GROUND=fixtures/grounds/jakarta-bay`): the chart drawn whole at its
+  cover zoom with the band reading `JAKARTA BAY`, and the GROUND card with the
+  record's corners, its extent (221.2 km × 147.9 km), its resolution
+  (216.0 / 192.6 m/px) and `EXACT`.
+- **Not captured:** a swap driven through the card's own USE verb (the seed
+  opens on the chart, so the swap's pixels come from the spike rather than the
+  window), and the folded/narrow window. Both are owed.
+
+Two tests in this tree fail and are untouched by this change:
+`map_render::tests::quad_bow_follows_the_compass` (a float tolerance) and
+`sim::tests::order_move_applies_then_higher_overrides_loudly` (sim authority
+ordering).

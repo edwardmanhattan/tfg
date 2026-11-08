@@ -296,6 +296,20 @@ _Avoid_: card, bubble, dispatch (that is the ACT of composing one)
 The act of composing and sending one message: the envelope (kind, marking, degree, audience, identity) and the body. The composer is the dispatch form.
 _Avoid_: despatch (for a message itself), send (that's the press)
 
+## The ground
+
+**Ground**:
+The picture the fixes are drawn on: the Standard ground (the console's tile chart) or a Custom ground. It is the map's ground, not an exercise's property.
+_Avoid_: map (the whole surface), tiles
+
+**Custom ground**:
+A local image plus the georeference that places it on the earth. It belongs to this machine and is never sent to Minos — a hull's position is a latitude and a longitude, and the server has no map to put them on.
+_Avoid_: chart (that is the picture the operator brought), custom map
+
+**Georeference**:
+The four corners that place a Custom ground's picture: top-left, top-right, bottom-right, bottom-left, each a latitude and a longitude in image order. A parallelogram in Mercator x/y places the picture exactly; anything else is stated as approximate, in metres.
+_Avoid_: calibration points, control points
+
 ## Creation
 
 The flow that makes a game or a Saved Scenario: the landing, one draft, six

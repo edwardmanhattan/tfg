@@ -152,15 +152,110 @@ pub fn prepare_runtime_cache(runtime: &Path) -> Result<PathBuf, String> {
     Ok(runtime.to_path_buf())
 }
 
+// ---------------------------------------------------------------------------
+// The custom ground's picture
+// ---------------------------------------------------------------------------
+
+/// The bytes MapLibre's `asset://` source answers with, for a custom ground.
+///
+/// **Registered once per process, before any renderer is built** — MapLibre
+/// caches its file sources at renderer construction, so a later registration
+/// would serve nothing. The slot is therefore mutable rather than the
+/// registration: a ground swap replaces the BYTES and then loads a new style,
+/// so no style can ever be asking for a picture that is not there.
+#[derive(Clone, Default)]
+pub struct GroundAssets {
+    png: Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+}
+
+impl GroundAssets {
+    /// Put a new picture in the slot. The next style that asks for it gets
+    /// these bytes.
+    pub fn set(&self, bytes: Vec<u8>) {
+        if let Ok(mut slot) = self.png.lock() {
+            *slot = Some(bytes);
+        }
+    }
+
+    fn get(&self) -> Option<Vec<u8>> {
+        self.png.lock().ok().and_then(|slot| slot.clone())
+    }
+}
+
+impl maplibre_native::FileSource for GroundAssets {
+    fn can_request(&self, request: &maplibre_native::ResourceRequest) -> bool {
+        request.url.starts_with("asset://")
+    }
+
+    fn request(
+        &self,
+        request: maplibre_native::ResourceRequest,
+        responder: maplibre_native::Responder,
+    ) -> maplibre_native::RequestHandle {
+        match self.get() {
+            Some(bytes) if request.url == crate::ground::GROUND_IMAGE_URL => {
+                eprintln!(
+                    "ground asset served: {} ({} bytes)",
+                    request.url,
+                    bytes.len()
+                );
+                responder.complete(maplibre_native::file_source::Response::data(bytes));
+            }
+            Some(_) => {
+                responder.complete(maplibre_native::file_source::Response::error(
+                    maplibre_native::file_source::ErrorReason::NotFound,
+                    format!("no asset at {}", request.url),
+                ));
+            }
+            None => {
+                responder.complete(maplibre_native::file_source::Response::error(
+                    maplibre_native::file_source::ErrorReason::NotFound,
+                    "no ground picture has been set",
+                ));
+            }
+        }
+        maplibre_native::RequestHandle::Done
+    }
+}
+
+/// Register the ground's asset source, once, and return the slot it reads.
+///
+/// Called at the top of the map thread — BEFORE the first renderer exists —
+/// and again by every swap, which then only touches the bytes.
+pub fn ground_assets() -> GroundAssets {
+    static SLOT: std::sync::OnceLock<GroundAssets> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| {
+        let assets = GroundAssets::default();
+        maplibre_native::register_file_source(
+            maplibre_native::FileSourceType::Asset,
+            assets.clone(),
+        );
+        assets
+    })
+    .clone()
+}
+
 /// A persistent map scene: build once, re-render for the process lifetime.
 pub struct LiveMap {
     renderer: ImageRenderer<Continuous>,
     w: u32,
     h: u32,
+    /// The standard style, kept so a ground can be given back.
+    style_url: String,
+    /// The observer's two flags, kept: a live swap waits on the same
+    /// callbacks a startup load does, and neither may be a second observer.
+    loaded: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
 }
 
 impl LiveMap {
     /// Build the scene and pump until the style is loaded.
+    ///
+    /// `ground` is what the scene draws UNDER the fixes: the standard chart or
+    /// a custom one. A custom ground's picture is already in
+    /// [`ground_assets`] when this is called — the caller sets the bytes
+    /// before handing the style over, and the style's own URL is fixed, so the
+    /// two cannot disagree.
     pub fn new(
         center: (f64, f64),
         zoom: f64,
@@ -168,12 +263,17 @@ impl LiveMap {
         h: u32,
         style_url: &str,
         cache_path: PathBuf,
+        ground: &crate::ground::GroundStyle,
     ) -> Self {
+        // THE ASSET SOURCE, BEFORE THE RENDERER: MapLibre caches its file
+        // sources at construction, so registering after this line would serve
+        // nothing — a trap that costs a silent, background-only map.
+        let _assets = ground_assets();
         let mut renderer = ImageRendererBuilder::new()
             .with_size(NonZeroU32::new(w).unwrap(), NonZeroU32::new(h).unwrap())
             .with_resource_options(
                 ResourceOptions::default()
-                .with_cache_path(cache_path)
+                    .with_cache_path(cache_path)
                     .with_maximum_cache_size(256 * 1024 * 1024),
             )
             .build_continuous_renderer();
@@ -188,28 +288,84 @@ impl LiveMap {
             let failed = failed.clone();
             move |e| {
                 eprintln!("map failed to load: {}", e.message);
-                failed.store(true, Ordering::SeqCst);
+                failed.store(true, Ordering::SeqCst)
             }
         });
         renderer.update_camera(
             &CameraUpdate::new().center(LatLng { lat: center.0, lng: center.1 }).zoom(zoom),
         );
-        renderer.load_style_from_url(&style_url.parse().unwrap());
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while !loaded.load(Ordering::SeqCst) {
-            if failed.load(Ordering::SeqCst) {
-                panic!("map style failed to load");
-            }
-            if std::time::Instant::now() > deadline {
-                panic!("map style never loaded");
-            }
-            renderer.render_once();
-            std::thread::sleep(Duration::from_millis(50));
+        let mut map = Self {
+            renderer,
+            w,
+            h,
+            style_url: style_url.to_string(),
+            loaded,
+            failed,
+        };
+        if let Err(why) = map.apply_ground(ground) {
+            // STARTUP IS THE ONE PLACE A FAILED STYLE IS FATAL: there is no
+            // previous picture to keep, and a window with no map is not a
+            // window this console can be driven in.
+            panic!("map style failed to load: {why}");
         }
-        let mut map = Self { renderer, w, h };
         // Let the first tiles arrive before anyone reads a frame.
         map.pump(8);
         map
+    }
+
+    /// Draw a different ground, live.
+    ///
+    /// The scene, the camera and the size are KEPT: a style load is not a
+    /// rebuild, and a ground swap that threw the camera away would move the
+    /// operator's view for a change they made about the picture. A failure
+    /// leaves the previous ground in place and answers with a sentence — a
+    /// swap is the operator's action, so it must not be a panic.
+    pub fn set_ground(&mut self, ground: &crate::ground::GroundStyle) -> Result<(), String> {
+        self.apply_ground(ground)
+    }
+
+    fn apply_ground(&mut self, ground: &crate::ground::GroundStyle) -> Result<(), String> {
+        match ground {
+            crate::ground::GroundStyle::Standard => {
+                let url = self
+                    .style_url
+                    .parse()
+                    .map_err(|e| format!("the standard style is not a URL: {e}"))?;
+                self.loaded.store(false, Ordering::SeqCst);
+                self.failed.store(false, Ordering::SeqCst);
+                let _request = self.renderer.load_style_from_url(&url);
+                self.await_style()
+            }
+            crate::ground::GroundStyle::Custom { json, png } => {
+                // The bytes FIRST: the style's source asks for them the moment
+                // it is parsed.
+                ground_assets().set(png.clone());
+                self.loaded.store(false, Ordering::SeqCst);
+                self.failed.store(false, Ordering::SeqCst);
+                let _request = self.renderer.load_style_from_json_str(json);
+                self.await_style()
+            }
+        }
+    }
+
+    /// Pump until the style load reports, or the deadline passes.
+    ///
+    /// The request itself is DROPPED rather than waited on: the observer's
+    /// callbacks are the load's own report, and holding the request would keep
+    /// a mutable borrow of the renderer this loop has to pump.
+    fn await_style(&mut self) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !self.loaded.load(Ordering::SeqCst) {
+            if self.failed.load(Ordering::SeqCst) {
+                return Err("the style could not be loaded".to_string());
+            }
+            if std::time::Instant::now() > deadline {
+                return Err("the style did not load in time".to_string());
+            }
+            self.renderer.render_once();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
     }
 
     /// Move the camera; the next [`Self::frame_rgba`] shows the new view.

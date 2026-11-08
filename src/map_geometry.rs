@@ -252,13 +252,32 @@ pub struct FramePlacement {
 /// pixels the projection above uses.
 ///
 /// The same arithmetic [`project_mercator`] does, named once so the
-/// placement below cannot drift from it by a factor of two.
-fn world_px(lat: f64, lon: f64, zoom: f64) -> (f64, f64) {
+/// placement below cannot drift from it by a factor of two — and public
+/// because a CUSTOM GROUND is placed by the same arithmetic: its four
+/// corners are georeferenced with this function and nothing else, so the
+/// chart and the markers cannot be two projections of one earth.
+pub fn world_px(lat: f64, lon: f64, zoom: f64) -> (f64, f64) {
     let scale = WORLD_BASE_PX * 2f64.powf(zoom);
     let x = (lon + 180.0) / 360.0 * scale;
     let s = (lat.to_radians().tan() + 1.0 / lat.to_radians().cos()).ln();
     let y = (1.0 - s / std::f64::consts::PI) / 2.0 * scale;
     (x, y)
+}
+
+/// The ground a WORLD PIXEL names at a zoom: the exact inverse of
+/// [`world_px`].
+///
+/// Its own function rather than a call through
+/// [`unproject_mercator`](crate::map_geometry::unproject_mercator), because
+/// the inverse is needed where there is no camera — a custom ground clamps
+/// its own centre in world pixels, and going through a camera to get back
+/// would be two chances to disagree about where the camera is.
+pub fn world_latlon(x: f64, y: f64, zoom: f64) -> (f64, f64) {
+    let scale = WORLD_BASE_PX * 2f64.powf(zoom);
+    let lon = x / scale * 360.0 - 180.0;
+    let s = (1.0 - 2.0 * y / scale) * std::f64::consts::PI;
+    let lat = s.sinh().atan().to_degrees();
+    (lat, lon)
 }
 
 /// Where the map frame sits in the window: a UNIFORM scale that covers the

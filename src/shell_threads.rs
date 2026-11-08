@@ -199,12 +199,23 @@ pub struct MapConfig {
     /// Initial pixel size; a request at a different size rebuilds the scene.
     pub width: u32,
     pub height: u32,
-    /// MapLibre style URL.
+    /// MapLibre style URL — the STANDARD chart, kept so a custom ground can
+    /// be given back.
     pub style: String,
     /// Prepared runtime cache (see `map_render::prepare_runtime_cache`).
     pub cache: std::path::PathBuf,
     /// Pumps for a jump (a recentre); the ordinary gesture spends fewer.
     pub jump_pump: u32,
+    /// What the first frame draws under the fixes.
+    pub ground: crate::ground::GroundStyle,
+    /// A different ground, at any time. Newest wins, like the frames: a burst
+    /// of picks is one swap, and the one that lands is the one the operator
+    /// stopped on.
+    pub ground_rx: std::sync::mpsc::Receiver<crate::ground::GroundStyle>,
+    /// A sentence for the shell when a ground could not be drawn. The scene
+    /// KEEPS the previous style: a swap the operator asked for must not leave
+    /// a blank map.
+    pub notice_tx: std::sync::mpsc::Sender<String>,
 }
 
 /// Spawn the map thread: it owns the persistent MapLibre scene and answers
@@ -222,7 +233,11 @@ pub fn spawn_map_thread(config: MapConfig) -> (Sender<MapReq>, Receiver<MapResp>
     let (req_tx, req_rx) = mpsc::channel::<MapReq>();
     let (resp_tx, resp_rx) = mpsc::channel::<MapResp>();
     let handle = std::thread::spawn(move || {
-        use crate::map_render::LiveMap;
+        use crate::map_render::{ground_assets, LiveMap};
+        // THE GROUND'S ASSET SOURCE IS REGISTERED FIRST, before any renderer
+        // exists: MapLibre caches its file sources at construction, so a
+        // registration after the first scene would serve nothing at all.
+        let _assets = ground_assets();
         // The scene is built LAZILY, at the size the first request asks for.
         // The map thread's own default (800x600) is not the console's: the
         // console asks for the window's own device pixels, so a map drawn
@@ -233,6 +248,9 @@ pub fn spawn_map_thread(config: MapConfig) -> (Sender<MapReq>, Receiver<MapResp>
         // for.
         let mut size = (0u32, 0u32);
         let mut scene: Option<LiveMap> = None;
+        // The ground in force. Newest-wins like the frames; a scene built
+        // later starts on whatever this says at that moment.
+        let mut ground = config.ground.clone();
         while let Ok(first) = req_rx.recv() {
             // Newest-wins: a burst of scroll-zoom requests renders once, so
             // the texture never lags seconds behind.
@@ -240,20 +258,39 @@ pub fn spawn_map_thread(config: MapConfig) -> (Sender<MapReq>, Receiver<MapResp>
             for newer in req_rx.try_iter() {
                 latest = newer;
             }
+            // A GROUND CHANGE IS A STYLE, NOT A REBUILD. The scene, the
+            // camera and the size are kept; only what it draws under the
+            // fixes changes.
+            let mut ground_changed = false;
+            for newer in config.ground_rx.try_iter() {
+                ground = newer;
+                ground_changed = true;
+            }
             let (seq, at, zoom, px, pump) = latest;
             if scene.is_none() || px != size {
                 // Window resize: rebuild the scene once at the new size.
-                scene = Some(LiveMap::new(
+                let built = LiveMap::new(
                     at,
                     zoom,
                     px.0.max(1),
                     px.1.max(1),
                     &config.style,
                     config.cache.clone(),
-                ));
+                    &ground,
+                );
+                scene = Some(built);
                 size = px;
+                // The new scene already draws `ground`.
+                ground_changed = false;
             }
             let scene = scene.as_mut().expect("built just above");
+            if ground_changed {
+                if let Err(why) = scene.set_ground(&ground) {
+                    let _ = config
+                        .notice_tx
+                        .send(format!("the chart could not be drawn: {why}"));
+                }
+            }
             scene.set_center(at, zoom);
             // Smoothness measurement: round-trip cost per frame, split so
             // tile lag can be told apart from pump sleeps and readback.

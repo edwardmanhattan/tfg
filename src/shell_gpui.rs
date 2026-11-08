@@ -460,6 +460,11 @@ enum WhichPanel {
     /// or task groups a commander holds.
     Crew,
     Comms,
+    /// The GROUND card: the custom charts this machine holds, the four corners
+    /// that place one, and which of them the map draws under the fixes. A
+    /// modal because a chart is a form with eight numbers on it, not a widget
+    /// beside the water.
+    Ground,
     /// One hull's passengers, opened from the Fleet island's piece rows.
     /// The console's floating "Embarked" island, which this shell has no
     /// floating version of — so the modal zone hosts it. Visibility is the
@@ -1021,6 +1026,28 @@ struct IslandDemo {
     /// NEXT pick goes, not what the draft holds.
     msg_audience_target: AudienceTarget,
 
+    /// The custom grounds this machine holds, as the store listed them, and
+    /// the one the map is asked to draw. `None` is the standard chart — the
+    /// ordinary state, and what a machine that never imported a picture has.
+    grounds: Vec<crate::ground::GroundRecord>,
+    ground: Option<crate::ground::GroundRecord>,
+    /// The ground the panel is EDITING: a stored record, or the one an import
+    /// just made. Separate from `ground` because editing a chart is not using
+    /// it — the operator may save corners and never put the chart on the map.
+    ground_pick: Option<crate::ground::GroundRecord>,
+    /// The chart that was in force BEFORE the last swap. A refused swap puts
+    /// this claim back: the map kept the old picture, so the panel must too.
+    ground_prev: Option<crate::ground::GroundRecord>,
+    /// The ground the panel asked to delete, so the answer can name it.
+    ground_deleting: Option<String>,
+    /// The import's path, typed or dropped.
+    ground_path: String,
+    ground_status: Status,
+    /// THE PANEL'S NINE FIELDS: the eight corner coordinates in image order
+    /// (lat, lon each) and the name. Parsed on SAVE — a coordinate that cannot
+    /// be read must not become a zero.
+    ground_fields: GroundFields,
+    ground_open: bool,
     /// THE CHAIN, as the server resolves it for the draft's own origin.
     ///
     /// Read on demand — the composer opening, a changed node or kind, a
@@ -1520,7 +1547,7 @@ struct IslandDemo {
     /// the `compose_*` plumbing: the scenario composer, the book's step row,
     /// the telegram and the planning card's window.
     compose_focus: usize,
-    compose_handles: [Option<gpui::FocusHandle>; 31],
+    compose_handles: [Option<gpui::FocusHandle>; 41],
     compose_busy: bool,
     compose_status: Status,
     /// JOIN A ROOM: the invitation key an invited player pastes on the
@@ -2194,6 +2221,11 @@ const CARET_BLINK_MS: u128 = 530;
 /// scrollbar to reach the rest of the line. A card's height is its content's
 /// height: the fix is the box, not the content.
 const SETTINGS_H: f32 = 224.0;
+/// The GROUND card: a library, an import row and eight coordinates. Taller
+/// than the authoring forms because the corners are a form of their own, and
+/// never taller than the window it opens in.
+const GROUND_W: f32 = 760.0;
+const GROUND_H: f32 = 640.0;
 /// The authoring card: taller than any readout panel, because the composer
 /// form is six fields plus a mode row and the book grows with its steps
 /// (the console's own creator is 560x620). Shrinking either form onto the
@@ -4288,6 +4320,8 @@ impl IslandDemo {
             order_tx,
             path,
             None,
+            Vec::new(),
+            None,
         );
         // THE CONSOLE, FOR THE CALLERS THAT ASK FOR IT. The shipped launch
         // opens the launcher instead (see `run`), but a headless test that
@@ -4315,6 +4349,12 @@ impl IslandDemo {
         order_tx: OrderSink,
         library_path: std::path::PathBuf,
         settings_path: Option<std::path::PathBuf>,
+        // The custom grounds this machine holds, and the one the map was
+        // asked to draw at startup. The BINARY read them (it built the first
+        // style); the shell holds them for the panel and for the camera's own
+        // clamp, which is arithmetic the UI needs every frame.
+        grounds: Vec<crate::ground::GroundRecord>,
+        ground: Option<crate::ground::GroundRecord>,
     ) -> Self {
         // `TFG_PHASE` seeds the PHASE, and it seeds it ON THE SESSION, so
         // the whole console behaves as that phase: the layout, the rail, the
@@ -4540,6 +4580,21 @@ impl IslandDemo {
             msg_audience_target: AudienceTarget::default(),
             msg_address: MsgAddressState::default(),
             msg_cc_manual: Vec::new(),
+            grounds,
+            ground: ground.clone(),
+            ground_pick: ground.clone(),
+            ground_prev: None,
+            ground_deleting: None,
+            ground_path: String::new(),
+            ground_status: Status::default(),
+            ground_fields: {
+                let mut fields = GroundFields::default();
+                fields.seed(ground.as_ref());
+                fields
+            },
+            // `TFG_GROUND_PANEL=1` opens the chart card for a headless
+            // capture, the same seed-the-state precedent as the comms island.
+            ground_open: std::env::var("TFG_GROUND_PANEL").as_deref() == Ok("1"),
             comms_open_id: seeded_comms_memo(),
             comms_composing: seeded_comms_compose(),
             comms_pane_reading: false,
@@ -4903,7 +4958,8 @@ impl IslandDemo {
             compose_handles: [
                 None, None, None, None, None, None, None, None, None, None, None, None, None, None,
                 None, None, None, None, None, None, None, None, None, None, None, None, None,
-                None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
+                None,
             ],
             compose_busy: false,
             compose_status: Status::empty(),
@@ -5309,7 +5365,457 @@ impl IslandDemo {
             demo.flow_manifest = Some(host);
             demo.flow_basket_open = true;
         }
+        // A SEEDED CHART IS ON THIS MACHINE, and the panel's library must say
+        // so: `TFG_GROUND` reads a folder the store does not own, and a list
+        // that omitted the chart in force would claim there is none.
+        if let Some(active) = demo.ground.clone() {
+            if !demo.grounds.iter().any(|g| g.slug == active.slug) {
+                demo.grounds.push(active);
+                demo.grounds
+                    .sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            }
+        }
+        // THE OPENING CAMERA IS CLAMPED TO THE GROUND, like every later one.
+        // The console opens at its own zoom (z11 over Jakarta), which is far
+        // past the zoom a 2-degree chart covers — and a chart opened at ten
+        // times its own scale is three grid lines and no picture. The clamp is
+        // the same one `move_camera` applies, so the map opens on what the
+        // operator would get by panning.
+        if let Some((center, zoom)) = demo.ground_home() {
+            demo.map_center = center;
+            demo.map_zoom = zoom;
+        }
         demo
+    }
+
+    /// THE GROUND CARD: the charts this machine holds, the four corners that
+    /// place one, and which of them the map draws under the fixes.
+    ///
+    /// A form, not a dialog: eight coordinates and a name, with the arithmetic
+    /// the corners imply stated beside them (the chart's size on the ground,
+    /// its picture's own resolution, and whether the renderer can place it
+    /// exactly). The list above is the library; the fields below are the one
+    /// record being edited.
+    fn ground_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(view::PANEL_GAP))
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .p(px(view::PANEL_PAD));
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .h(px(view::title_h()))
+                .child(kit::mono_caps("GROUND", view::TITLE_PT, kit::VALUE_INK))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(kit::machine(
+                            self.ground
+                                .as_ref()
+                                .map(|g| g.name.clone())
+                                .unwrap_or_else(|| "standard chart".to_string()),
+                            view::MACHINE_PT,
+                            kit::MUTED_INK,
+                        ))
+                        .child(
+                            div()
+                                .id("close-ground")
+                                .cursor_pointer()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.ground_open = false;
+                                    cx.notify();
+                                }))
+                                .child(kit::mono_caps("CLOSE", view::LABEL_PT, kit::MUTED_INK)),
+                        ),
+                ),
+        );
+        col = col.child(kit::edge_rule());
+
+        // The body scrolls: the library plus nine fields is taller than any
+        // card the window will hold, and a form whose last verb is off the
+        // bottom is a form nobody can submit.
+        let mut body = div().flex().flex_col().gap(px(view::PANEL_GAP)).w_full();
+
+        // THE LIBRARY. The standard chart is a row like any other, so "go
+        // back" is the same verb as "use" rather than a second vocabulary.
+        let mut list = div().flex().flex_col().gap(px(2.0)).w_full();
+        let standard_now = self.ground.is_none();
+        list = list.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .py(px(3.0))
+                .border_b(px(kit::EDGE_WIDTH))
+                .border_color(rgba(kit::RULE_INK))
+                .child(kit::human(
+                    "Standard chart",
+                    view::BODY_PT,
+                    if standard_now { kit::VALUE_INK } else { kit::MUTED_INK },
+                ))
+                .child(div().flex_1())
+                .when(standard_now, |d| {
+                    d.child(kit::tag("IN USE", kit::LIVE_INK, false))
+                })
+                .when(!standard_now, |d| {
+                    d.child(
+                        div()
+                            .id("ground-standard")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| view.standard_ground(cx)))
+                            .child(button("USE", true, false, false)),
+                    )
+                }),
+        );
+        let grounds = self.grounds.clone();
+        if grounds.is_empty() {
+            list = list.child(kit::remark(
+                "No charts on this machine yet. Import a picture below; nothing about it \
+                 is sent to the exercise.",
+                kit::MUTED_INK,
+            ));
+        }
+        for (i, record) in grounds.iter().enumerate() {
+            let slug = record.slug.clone();
+            let in_use = self.ground.as_ref().is_some_and(|g| g.slug == record.slug);
+            let picked = self
+                .ground_pick
+                .as_ref()
+                .is_some_and(|g| g.slug == record.slug);
+            let calibrated = record.corners.is_some();
+            let detail = format!(
+                "{} \u{00b7} {} x {}",
+                record.source_name, record.image_width, record.image_height
+            );
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .py(px(3.0))
+                .px(px(4.0))
+                .border_b(px(kit::EDGE_WIDTH))
+                .border_color(rgba(kit::RULE_INK))
+                .when(picked, |d| d.bg(rgba(kit::RULE_INK)))
+                // THE NAME COLUMN HAS A WIDTH, and that is load-bearing: a
+                // clipped text block inside a stretched flex column measured
+                // to zero width in this toolkit and drew an ellipsis and
+                // nothing else. A definite width is also what a chart's row
+                // wants — the verbs line up down the list.
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .w(px(320.0))
+                        .flex_shrink_0()
+                        .min_w_0()
+                        // Each line gets a full-width wrapper for the reason
+                        // the extent line does: a clipped text block inside a
+                        // stretched column measures to zero here.
+                        .child(
+                            div()
+                                .w_full()
+                                .child(kit::human(record.name.clone(), view::BODY_PT, kit::VALUE_INK)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .child(kit::human(detail, view::LABEL_PT, kit::MUTED_INK)),
+                        ),
+                )
+                .child(div().flex_1())
+                .when(!calibrated, |d| {
+                    d.child(kit::tag("UNCALIBRATED", WARNING_SAND, true))
+                })
+                .when(in_use, |d| d.child(kit::tag("IN USE", kit::LIVE_INK, false)))
+                .child(
+                    div()
+                        .id(("ground-edit", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let record = record.clone();
+                            move |view, _, _, cx| {
+                                view.edit_ground(Some(record.clone()));
+                                cx.notify();
+                            }
+                        }))
+                        .child(button("EDIT", true, false, picked)),
+                )
+                .child(
+                    div()
+                        .id(("ground-use", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let record = record.clone();
+                            move |view, _, _, cx| view.use_ground(record.clone(), cx)
+                        }))
+                        .child(button("USE", true, !calibrated, in_use)),
+                )
+                .child(
+                    div()
+                        .id(("ground-delete", i))
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let slug = slug.clone();
+                            move |view, _, _, cx| view.delete_ground(slug.clone(), cx)
+                        }))
+                        .child(button("DELETE", true, false, false)),
+                );
+            list = list.child(row);
+        }
+        body = body.child(list);
+
+        // THE IMPORT. A drop target and a typed path: the console has no file
+        // dialog and is not gaining one here, and a path is what an
+        // air-gapped operator has anyway.
+        let mut import = div()
+            .id("ground-import")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .p(px(6.0))
+            .border(px(kit::EDGE_WIDTH))
+            .border_dashed()
+            .border_color(rgba(kit::EDGE_INK))
+            .child(kit::mono_caps("IMPORT", view::LABEL_PT, kit::MUTED_INK))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.compose_field(40, cx)),
+            )
+            .child(
+                div()
+                    .id("ground-load")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| view.import_ground(cx)))
+                    .child(button("LOAD", true, false, false)),
+            )
+            .child(kit::remark(
+                "or drop one here",
+                kit::MUTED_INK,
+            ))
+            .can_drop(|payload, _, _| payload.downcast_ref::<gpui::ExternalPaths>().is_some())
+            .on_drop(cx.listener(
+                |view, paths: &gpui::ExternalPaths, _, cx| {
+                    if let Some(path) = paths.paths().first() {
+                        view.ground_path = path.display().to_string();
+                        view.import_ground(cx);
+                    }
+                },
+            ));
+        import = import.on_mouse_down(MouseButton::Left, hear_click);
+        body = body.child(import);
+        body = body.child(kit::edge_rule());
+
+        // THE RECORD BEING EDITED.
+        let Some(pick) = self.ground_pick.clone() else {
+            body = body.child(kit::remark(
+                "Select a chart above, or import one, to set its corners.",
+                kit::MUTED_INK,
+            ));
+            col = col.child(
+                div()
+                    .id("ground-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(body),
+            );
+            return col.into_any_element();
+        };
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(kit::mono_caps("NAME", view::LABEL_PT, kit::MUTED_INK))
+                .child(div().w(px(260.0)).child(self.compose_field(39, cx)))
+                .child(kit::machine(
+                    format!(
+                        "{} x {} px \u{00b7} {}",
+                        pick.image_width, pick.image_height, pick.source_name
+                    ),
+                    view::MACHINE_PT,
+                    kit::MUTED_INK,
+                )),
+        );
+        // The four corners, clockwise from the top left — the SAME order the
+        // image source takes, so a corner is never named one thing here and
+        // another on the wire.
+        for (i, (label, lat, lon)) in [
+            ("TOP LEFT", 31usize, 32usize),
+            ("TOP RIGHT", 33, 34),
+            ("BOTTOM RIGHT", 35, 36),
+            ("BOTTOM LEFT", 37, 38),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body = body.child(
+                div()
+                    .id(("ground-corner", i))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(96.0)).flex_shrink_0().child(kit::mono_caps(
+                        label,
+                        view::LABEL_PT,
+                        kit::MUTED_INK,
+                    )))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(kit::mono_caps("lat", view::LABEL_PT, CUT_GREY))
+                            .child(div().w(px(160.0)).child(self.compose_field_face(lat, true, cx))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.0))
+                            .child(kit::mono_caps("lon", view::LABEL_PT, CUT_GREY))
+                            .child(div().w(px(160.0)).child(self.compose_field_face(lon, true, cx))),
+                    ),
+            );
+        }
+        // THE ARITHMETIC THE CORNERS IMPLY, stated: how big the chart is on
+        // the ground, how many metres its own pixel is worth, and whether the
+        // renderer can place it exactly.
+        let mut readout = div().flex().flex_col().gap(px(2.0)).w_full();
+        match self.ground_fields.corners() {
+            Err(why) => {
+                readout = readout.child(kit::remark(why, WARNING_SAND));
+            }
+            Ok(None) => {
+                readout = readout.child(kit::remark(
+                    "No corners yet. Read them off the chart's own graticule: the top left \
+                     corner of the picture, then clockwise.",
+                    kit::MUTED_INK,
+                ));
+            }
+            Ok(Some(corners)) => {
+                let (east_west, north_south) = corners.extent_m();
+                let (mx, my) = corners.image_mpp((pick.image_width, pick.image_height));
+                // The machine line states the arithmetic the corners imply.
+                // The wrapper is not decoration: a clipped text block in a
+                // stretched column measured to zero width in this toolkit and
+                // drew an ellipsis and nothing else.
+                readout = readout.child(
+                    div()
+                        .w_full()
+                        .child(kit::machine(
+                            format!(
+                                "{:.1} km x {:.1} km on the ground \u{00b7} {:.1} m/px across, {:.1} m/px down",
+                                east_west / 1000.0,
+                                north_south / 1000.0,
+                                mx,
+                                my
+                            ),
+                            view::MACHINE_PT,
+                            kit::MUTED_INK,
+                        )),
+                );
+                match corners.check() {
+                    crate::ground::GroundCheck::Exact => {
+                        readout = readout.child(kit::tag("EXACT", kit::LIVE_INK, false));
+                    }
+                    crate::ground::GroundCheck::Approximate { error_m } => {
+                        readout = readout.child(kit::tag(
+                            format!(
+                                "KEYSTONED \u{00b7} UP TO {:.0} M OFF AT THE CENTRE",
+                                error_m
+                            ),
+                            WARNING_SAND,
+                            true,
+                        ));
+                    }
+                    crate::ground::GroundCheck::Refused(why) => {
+                        readout = readout.child(kit::remark(why, FAULT_RED));
+                    }
+                }
+            }
+        }
+        body = body.child(readout);
+
+        let calibrated = pick.corners.is_some();
+        let status = self.ground_status.clone();
+        body = body.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .flex_wrap()
+                .child(
+                    div()
+                        .id("ground-save")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| view.save_ground(cx)))
+                        .child(button("SAVE", false, false, false)),
+                )
+                .child(
+                    div()
+                        .id("ground-use-edited")
+                        .cursor_pointer()
+                        .on_click(cx.listener({
+                            let record = pick.clone();
+                            move |view, _, _, cx| {
+                                // USE MEANS USE WHAT IS ON SCREEN, and a chart
+                                // used with corners that were never written is
+                                // a chart that comes back uncalibrated on the
+                                // next launch. So the fields are saved first
+                                // and the map is asked second.
+                                let mut record = record.clone();
+                                if let Ok(Some(corners)) = view.ground_fields.corners() {
+                                    record.corners = Some(corners);
+                                }
+                                let name = view.ground_fields.name.trim().to_string();
+                                if !name.is_empty() {
+                                    record.name = name;
+                                }
+                                view.remember_ground(&record);
+                                let _ = view
+                                    .order_tx
+                                    .send(ToBinary::SaveGround { record: record.clone() });
+                                view.use_ground(record.clone(), cx);
+                            }
+                        }))
+                        .child(button("USE THIS GROUND", false, !calibrated, false)),
+                )
+                .child(status_line(&status)),
+        );
+        col = col.child(
+            div()
+                .id("ground-body")
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(body),
+        );
+        col.into_any_element()
     }
 
     /// The Settings panel — the console's `settings_modal` ported, and the one
@@ -5375,6 +5881,41 @@ impl IslandDemo {
         col = col.child(kit::remark(
             "Every size on the console moves together \u{2014} titles, labels, readouts \
              and the column that holds them. Remembered across launches.",
+            kit::MUTED_INK,
+        ));
+        // GROUND: what the map draws under the fixes. This machine's own
+        // choice — nothing about it is sent to Minos — so it belongs beside
+        // the type size rather than in any exercise's panel.
+        col = col.child(kit::edge_rule());
+        col = col.child(kit::mono_caps("GROUND", view::LABEL_PT, kit::MUTED_INK));
+        col = col.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(kit::human(
+                    self.ground
+                        .as_ref()
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| "Standard chart".to_string()),
+                    view::BODY_PT,
+                    kit::VALUE_INK,
+                ))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("open-ground")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.open_ground_panel(cx);
+                        }))
+                        .child(button("GROUND\u{2026}", true, false, false)),
+                ),
+        );
+        col = col.child(kit::remark(
+            "A chart of your own, placed by four corners. Nothing about it is sent \
+             to the exercise \u{2014} it is this console's picture.",
             kit::MUTED_INK,
         ));
         col.into_any_element()
@@ -5456,8 +5997,295 @@ impl IslandDemo {
         };
         let settings = crate::settings::Settings {
             text_scale: Some(view::text_scale()),
+            // The chart this machine draws under the fixes. Written with the
+            // size because both are THIS machine's presentation and neither
+            // is sent to Minos; a save that dropped it would put the standard
+            // map back on the next launch without the operator asking.
+            ground: self.ground.as_ref().map(|g| g.slug.clone()),
         };
         let _ = settings.save(path);
+    }
+
+    // -----------------------------------------------------------------
+    // The ground
+    // -----------------------------------------------------------------
+
+    /// The corners in force, when this console draws a custom ground.
+    fn ground_corners(&self) -> Option<&crate::ground::GroundCorners> {
+        self.ground.as_ref().and_then(|g| g.corners.as_ref())
+    }
+
+    /// The camera, held on the chart.
+    ///
+    /// **The one place a camera is clamped to a ground.** Every local gesture
+    /// funnels through [`Self::move_camera`] — a pan, a wheel, a step, a jump,
+    /// a remote command — so the floor and the centre are enforced once rather
+    /// than in each of them. The standard chart keeps the console's own world
+    /// clamp (`ZOOM_MIN`/`ZOOM_MAX`); a custom ground replaces the floor with
+    /// the zoom that covers it, and keeps the centre inside its bounding box,
+    /// so a picture that is not the world can never be lost in one.
+    fn clamp_camera(&self, center: (f64, f64), zoom: f64) -> ((f64, f64), f64) {
+        let Some(corners) = self.ground_corners() else {
+            return (center, zoom.clamp(ZOOM_MIN, ZOOM_MAX));
+        };
+        let dims = if self.map_dims.0 > 0.0 && self.map_dims.1 > 0.0 {
+            (f64::from(self.map_dims.0), f64::from(self.map_dims.1))
+        } else {
+            (f64::from(self.map_px.0.max(1)), f64::from(self.map_px.1.max(1)))
+        };
+        let floor = corners.fit_zoom(dims).clamp(ZOOM_MIN, ZOOM_MAX);
+        let zoom = zoom.clamp(floor, ZOOM_MAX);
+        (corners.clamp_center(center), zoom)
+    }
+
+    /// THE CAMERA A CHART OPENS ON: the whole of it, centred.
+    ///
+    /// A chart at the console's own zoom (z11 over Jakarta) is a handful of
+    /// grid lines and no picture, so opening one, and putting one on the map,
+    /// means the zoom that COVERS the frame and the middle of the chart. The
+    /// floor in [`Self::clamp_camera`] is the same number; this is what to do
+    /// with it on the two occasions the operator means "show me the chart".
+    fn ground_home(&self) -> Option<((f64, f64), f64)> {
+        let corners = self.ground_corners()?;
+        let dims = if self.map_dims.0 > 0.0 && self.map_dims.1 > 0.0 {
+            (f64::from(self.map_dims.0), f64::from(self.map_dims.1))
+        } else {
+            (f64::from(self.map_px.0.max(1)), f64::from(self.map_px.1.max(1)))
+        };
+        Some((
+            corners.pixel_at((0.5, 0.5)),
+            corners.fit_zoom(dims).clamp(ZOOM_MIN, ZOOM_MAX),
+        ))
+    }
+
+    /// Re-fit the chart once the window has told the console how big it is.
+    ///
+    /// The construction-time fit uses the DESIGN size (800x600): the window's
+    /// real pixels arrive with the first frame, and a chart fitted to the
+    /// wrong frame covers half of it. So the opening view follows the settled
+    /// size ONCE — until the operator moves the camera, which is the point at
+    /// which the view is theirs and not the chart's.
+    fn settle_ground_home(&mut self, cx: &mut Context<Self>) {
+        if self.map_moved || self.ground_corners().is_none() {
+            return;
+        }
+        if self.map_px == (0, 0) {
+            return;
+        }
+        let Some((center, zoom)) = self.ground_home() else {
+            return;
+        };
+        if (self.map_zoom - zoom).abs() < 0.01 && self.map_center == center {
+            return;
+        }
+        self.move_camera(center, zoom, cx);
+    }
+
+    /// The chart's name, for the band's readout. `None` on the standard chart,
+    /// which is what keeps the band byte-identical when there is no custom
+    /// ground.
+    fn ground_tag(&self) -> Option<String> {
+        let ground = self.ground.as_ref()?;
+        let name: String = ground.name.chars().take(18).collect();
+        Some(name.to_uppercase())
+    }
+
+    /// Open the GROUND card, on the chart in force (or the first stored one).
+    fn open_ground_panel(&mut self, cx: &mut Context<Self>) {
+        self.open_only(WhichPanel::Ground);
+        let pick = self
+            .ground
+            .clone()
+            .or_else(|| self.grounds.first().cloned());
+        self.edit_ground(pick);
+        cx.notify();
+    }
+
+    /// Point the panel's fields at one record (or at nothing), and clear the
+    /// line: an edit starts with no verdict on it.
+    fn edit_ground(&mut self, record: Option<crate::ground::GroundRecord>) {
+        self.ground_fields.seed(record.as_ref());
+        self.ground_pick = record;
+        self.ground_status = Status::default();
+    }
+
+    /// Ask the binary for one picture as a new ground.
+    fn import_ground(&mut self, cx: &mut Context<Self>) {
+        let path = self.ground_path.trim().to_string();
+        if path.is_empty() {
+            self.ground_status = Status::bad("name the image file first".to_string());
+            cx.notify();
+            return;
+        }
+        self.ground_status = Status::pending("reading the image\u{2026}".to_string());
+        let _ = self.order_tx.send(ToBinary::ImportGround { path });
+        cx.notify();
+    }
+
+    /// Write the panel's name and corners into the record on disk.
+    fn save_ground(&mut self, cx: &mut Context<Self>) {
+        let Some(mut record) = self.ground_pick.clone() else {
+            self.ground_status = Status::bad("import an image first".to_string());
+            cx.notify();
+            return;
+        };
+        let corners = match self.ground_fields.corners() {
+            Ok(corners) => corners,
+            Err(why) => {
+                self.ground_status = Status::bad(why);
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(corners) = &corners {
+            match corners.check() {
+                crate::ground::GroundCheck::Refused(why) => {
+                    self.ground_status = Status::bad(why);
+                    cx.notify();
+                    return;
+                }
+                crate::ground::GroundCheck::Approximate { error_m } => {
+                    // SAVED, but the operator is told: the console can place
+                    // this chart only approximately, and a marker may sit that
+                    // far from its own feature at the centre.
+                    self.ground_status = Status::good(format!(
+                        "the corners are not a rectangle \u{2014} markers may sit up to \
+                         {:.0} m off at the centre",
+                        error_m
+                    ));
+                }
+                crate::ground::GroundCheck::Exact => {
+                    self.ground_status = Status::pending("saving\u{2026}".to_string());
+                }
+            }
+        } else {
+            self.ground_status =
+                Status::bad("set all four corners before the chart can be drawn".to_string());
+        }
+        let name = self.ground_fields.name.trim().to_string();
+        if !name.is_empty() {
+            record.name = name;
+        }
+        record.corners = corners;
+        let _ = self.order_tx.send(ToBinary::SaveGround { record });
+        cx.notify();
+    }
+
+    /// Put a ground on the map.
+    fn use_ground(&mut self, record: crate::ground::GroundRecord, cx: &mut Context<Self>) {
+        if record.corners.is_none() {
+            self.ground_status =
+                Status::bad("this ground has no corners yet \u{2014} save them first".to_string());
+            cx.notify();
+            return;
+        }
+        self.ground_prev = self.ground.clone();
+        // The console can only say it ASKED: the swap is the map thread's and
+        // its only answer is a failure. A sentence that waited for a success
+        // nobody sends would sit on "drawing…" for the life of the session.
+        self.ground_status = Status::good(format!("using {}", record.name));
+        let slug = record.slug.clone();
+        self.ground = Some(record);
+        self.save_settings();
+        let _ = self.order_tx.send(ToBinary::SetGround { slug: Some(slug) });
+        // "USE THIS CHART" MEANS SHOW IT: the whole of it, centred. Leaving
+        // the camera where it was would put the operator on a patch of the new
+        // chart at the old chart's zoom.
+        if let Some((center, zoom)) = self.ground_home() {
+            self.move_camera(center, zoom, cx);
+        }
+        cx.notify();
+    }
+
+    /// Give the map back to the standard chart.
+    fn standard_ground(&mut self, cx: &mut Context<Self>) {
+        self.ground_prev = self.ground.clone();
+        self.ground = None;
+        self.ground_status = Status::good("the standard chart".to_string());
+        self.save_settings();
+        let _ = self.order_tx.send(ToBinary::SetGround { slug: None });
+        cx.notify();
+    }
+
+    /// Take a ground off this machine.
+    fn delete_ground(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.ground_deleting = Some(slug.clone());
+        self.ground_status = Status::pending("removing\u{2026}".to_string());
+        let _ = self.order_tx.send(ToBinary::DeleteGround { slug });
+        cx.notify();
+    }
+
+    /// One answer for the panel: a file operation's record, or a failed swap.
+    ///
+    /// **A refused swap puts the CLAIM back.** The map thread keeps the style
+    /// it had, so the panel must not go on saying the other chart is in force —
+    /// a surface that contradicts the picture is worse than a sentence about
+    /// why the swap failed.
+    fn apply_ground_event(&mut self, event: crate::ground::GroundEvent, cx: &mut Context<Self>) {
+        match event {
+            crate::ground::GroundEvent::Record { op, record } => match op {
+                crate::ground::GroundOp::Imported => {
+                    if let Some(record) = record {
+                        self.remember_ground(&record);
+                        self.edit_ground(Some(record.clone()));
+                        self.ground_status = Status::good(
+                            "imported \u{2014} read its four corners off the chart".to_string(),
+                        );
+                    }
+                }
+                crate::ground::GroundOp::Saved => {
+                    if let Some(record) = record {
+                        self.remember_ground(&record);
+                        let was_active = self
+                            .ground
+                            .as_ref()
+                            .is_some_and(|g| g.slug == record.slug);
+                        self.edit_ground(Some(record.clone()));
+                        if was_active {
+                            // The chart in force changed its corners or its
+                            // name: ask the map for it again, or it would go on
+                            // drawing the old picture under the new record.
+                            let slug = record.slug.clone();
+                            self.ground = Some(record);
+                            self.save_settings();
+                            let _ = self.order_tx.send(ToBinary::SetGround { slug: Some(slug) });
+                        }
+                        if self.ground_status.is_empty() {
+                            self.ground_status = Status::good("saved".to_string());
+                        }
+                    }
+                }
+                crate::ground::GroundOp::Deleted => {
+                    let slug = self.ground_deleting.take();
+                    if let Some(slug) = slug {
+                        self.grounds.retain(|g| g.slug != slug);
+                        if self.ground.as_ref().is_some_and(|g| g.slug == slug) {
+                            self.ground = None;
+                            self.save_settings();
+                            let _ = self.order_tx.send(ToBinary::SetGround { slug: None });
+                        }
+                        if self.ground_pick.as_ref().is_some_and(|g| g.slug == slug) {
+                            let next = self.grounds.first().cloned();
+                            self.edit_ground(next);
+                        }
+                    }
+                    self.ground_status = Status::good("removed".to_string());
+                }
+            },
+            crate::ground::GroundEvent::Refused(why) => {
+                self.ground = self.ground_prev.take();
+                self.save_settings();
+                self.ground_status = Status::bad(why);
+            }
+        }
+        cx.notify();
+    }
+
+    /// File a record in the shell's list, replacing the one with its slug.
+    fn remember_ground(&mut self, record: &crate::ground::GroundRecord) {
+        self.grounds.retain(|g| g.slug != record.slug);
+        self.grounds.push(record.clone());
+        self.grounds.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     }
 
     /// One zoom step, clamped exactly as the console clamps.
@@ -5633,6 +6461,11 @@ impl IslandDemo {
     /// would make the map trail the pointer by a round trip — which is what
     /// the egui console's live texture and this placement are both for.
     fn move_camera(&mut self, center: (f64, f64), zoom: f64, cx: &mut Context<Self>) {
+        // THE GROUND HAS THE LAST WORD ON THE CAMERA, in one place: every
+        // local gesture funnels here — a pan, a wheel, a step, a jump, a
+        // remote command — so a custom chart's floor and its bounds are
+        // enforced once. On the standard chart this is the world's own clamp.
+        let (center, zoom) = self.clamp_camera(center, zoom);
         self.map_center = center;
         self.map_zoom = zoom;
         self.map_moved = true;
@@ -6187,6 +7020,18 @@ impl IslandDemo {
                         .child(kit::verb("+", kit::VerbLook::Live)),
                 ),
         );
+        // A PICTURE THAT IS NOT THE WORLD SAYS SO, in the band, beside the
+        // zoom the operator is reading anyway. The standard chart draws
+        // nothing here, so its band is unchanged.
+        if let Some(ground) = self.ground_tag() {
+            left = left
+                .child(sep())
+                .child(kit::mono_caps(
+                    ground,
+                    view::MACHINE_PT,
+                    kit::MUTED_INK,
+                ));
+        }
 
         // The right-hand group, right-to-left like the console's: a flex
         // spacer pushes it to the end whatever the window holds, so a narrow
@@ -6352,6 +7197,7 @@ impl IslandDemo {
         self.fleet_open = which == WhichPanel::Fleet;
         self.player_open = which == WhichPanel::Player;
         self.modal_open = which == WhichPanel::Settings;
+        self.ground_open = which == WhichPanel::Ground;
         self.sessions_open = which == WhichPanel::Sessions;
         self.book_open = which == WhichPanel::Book;
         self.board_open = which == WhichPanel::Board;
@@ -33610,6 +34456,21 @@ impl IslandDemo {
             28 => &self.msg_draft.sending_note,
             29 => &self.msg_draft.group_name,
             30 => &self.msg_draft.per,
+            // THE GROUND'S OWN FIELDS, after them: the chart's eight corner
+            // coordinates in image order (lat, lon each) and the name it is
+            // listed under. Text boxes, parsed on SAVE — a coordinate that
+            // cannot be read must not be silently a zero.
+            31 => &self.ground_fields.top_left_lat,
+            32 => &self.ground_fields.top_left_lon,
+            33 => &self.ground_fields.top_right_lat,
+            34 => &self.ground_fields.top_right_lon,
+            35 => &self.ground_fields.bottom_right_lat,
+            36 => &self.ground_fields.bottom_right_lon,
+            37 => &self.ground_fields.bottom_left_lat,
+            38 => &self.ground_fields.bottom_left_lon,
+            39 => &self.ground_fields.name,
+            // The import's own path: a file the operator names or drops.
+            40 => &self.ground_path,
             _ => &self.book_title,
         }
     }
@@ -33635,6 +34496,16 @@ impl IslandDemo {
             28 => &mut self.msg_draft.sending_note,
             29 => &mut self.msg_draft.group_name,
             30 => &mut self.msg_draft.per,
+            31 => &mut self.ground_fields.top_left_lat,
+            32 => &mut self.ground_fields.top_left_lon,
+            33 => &mut self.ground_fields.top_right_lat,
+            34 => &mut self.ground_fields.top_right_lon,
+            35 => &mut self.ground_fields.bottom_right_lat,
+            36 => &mut self.ground_fields.bottom_right_lon,
+            37 => &mut self.ground_fields.bottom_left_lat,
+            38 => &mut self.ground_fields.bottom_left_lon,
+            39 => &mut self.ground_fields.name,
+            40 => &mut self.ground_path,
             // The window's five fields, at the END of the index space so the
             // twenty the other forms own keep their numbers. The order is
             // `WindowDraft::fields`' order — the day, the real clock's two
@@ -33650,6 +34521,17 @@ impl IslandDemo {
     /// and no widget, so a field is a focus handle, a keystroke handler and
     /// a value. The label above it is `field_block`'s job.
     fn compose_field(&mut self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
+        self.compose_field_face(idx, false, cx)
+    }
+
+    /// The same well, in the machine face — for a field whose value is a
+    /// number the operator reads as data (a coordinate) rather than a word.
+    fn compose_field_face(
+        &mut self,
+        idx: usize,
+        machine_face: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let handle = match self.compose_handles[idx].clone() {
             Some(h) => h,
             None => {
@@ -33701,7 +34583,11 @@ impl IslandDemo {
             .border_color(rgba(if focused { RADAR_CYAN } else { HAIRLINE_SLATE }))
             .flex()
             .items_center()
-            .font_family(view::FACE_HUMAN)
+            .font_family(if machine_face {
+                view::FACE_MACHINE
+            } else {
+                view::FACE_HUMAN
+            })
             .text_size(px(view::pt(view::BODY_PT)))
             .text_color(rgba(if empty { IDLE_GREY } else { MAP_INK }))
             .on_mouse_down(
@@ -33807,6 +34693,8 @@ impl IslandDemo {
                     // The despatch form's five boxes cycle among
                     // themselves, like every other form on this console.
                     26..=30 => 26 + (idx - 26 + 1) % 5,
+                    // The ground's nine, in the form's own reading order.
+                    31..=39 => 31 + (idx - 31 + 1) % 9,
                     _ => 19,
                 };
                 self.compose_focus = next;
@@ -40177,6 +41065,37 @@ impl IslandDemo {
                     )
                     .into_any_element(),
             )
+        } else if self.ground_open {
+            // The chart card: an authoring form, so it takes the frame like
+            // the others, and it never grows past the window it opened in.
+            let card_h = GROUND_H.min(f32::from(window.viewport_size().height) - 48.0);
+            let card_w = GROUND_W.min(f32::from(window.viewport_size().width) - 48.0);
+            Some(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(rgba(Rgba::black_alpha(150)))
+                    .on_scroll_wheel(swallow_wheel)
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(card_w))
+                            .h(px(card_h))
+                            .min_w_0()
+                            .min_h_0()
+                            .block_mouse_except_scroll()
+                            .on_mouse_down(MouseButton::Left, hear_click)
+                            .child(modal_silhouette_at(card_w, card_h))
+                            .child(self.ground_body(cx)),
+                    )
+                    .into_any_element(),
+            )
         } else if self.modal_open {
             Some(
                 div()
@@ -42951,6 +43870,19 @@ pub enum ToBinary {
     /// `TERBUKA` may be a broadcast"). The composer collects them and the
     /// shell checks them; the binary sends them.
     SendMessage { draft: MsgDraftForm },
+    /// ONE PICTURE INTO THE GROUND STORE: decode it, cap it, write it into a
+    /// folder of its own with an UNCALIBRATED record. The answer is the record
+    /// the binary wrote, so the panel edits what is on disk rather than what a
+    /// second copy in the UI believes.
+    ImportGround { path: String },
+    /// WRITE ONE GROUND'S RECORD. The picture is already in its folder — the
+    /// import put it there — so a save is the name and the four corners.
+    SaveGround { record: crate::ground::GroundRecord },
+    /// TAKE A GROUND OFF THIS MACHINE, picture and record with it.
+    DeleteGround { slug: String },
+    /// DRAW A DIFFERENT GROUND. `None` is the standard chart. The map thread
+    /// keeps its camera and its scene: this is a style, not a rebuild.
+    SetGround { slug: Option<String> },
     /// Where a telegram would come from, and who it may reach: the chain,
     /// asked for the node the draft speaks from.
     ///
@@ -43830,6 +44762,11 @@ pub type EmbarkedFeed = std::boxed::Box<
         + 'static,
 >;
 
+/// The ground panel's answers: a file operation's record, or the map thread's
+/// sentence when a chart could not be drawn. Both are one question for the
+/// shell — "what happened to my chart" — so they share one drain.
+pub type GroundFeed = std::boxed::Box<dyn FnMut() -> Option<crate::ground::GroundEvent> + Send + 'static>;
+
 /// The chain read: the node it was asked with, and the answer or the
 /// server's sentence. The node rides BACK so an answer that overtakes a newer
 /// choice is dropped rather than installed as the wrong origin.
@@ -44660,6 +45597,88 @@ pub struct MsgAddressState {
     /// A read is in the air. The composer says so rather than showing the
     /// previous answer as if it were this one's.
     pub busy: bool,
+}
+
+/// The ground panel's text fields, in the panel's own order: the four corners
+/// clockwise from the top left, and the name.
+///
+/// Text rather than numbers, because a half-typed coordinate is a real state
+/// and a field that snapped to zero would place the chart at the Gulf of
+/// Guinea. Parsed once, on SAVE, where a bad value can be answered with a
+/// sentence.
+#[derive(Clone, Debug, Default)]
+pub struct GroundFields {
+    pub top_left_lat: String,
+    pub top_left_lon: String,
+    pub top_right_lat: String,
+    pub top_right_lon: String,
+    pub bottom_right_lat: String,
+    pub bottom_right_lon: String,
+    pub bottom_left_lat: String,
+    pub bottom_left_lon: String,
+    pub name: String,
+}
+
+impl GroundFields {
+    /// The corners these fields spell, or the reason they do not.
+    ///
+    /// Empty means "not calibrated yet" and is a valid answer (`Ok(None)`):
+    /// an imported picture is a ground before anybody has read its corners.
+    /// Half-filled is NOT — four corners or none.
+    fn corners(&self) -> Result<Option<crate::ground::GroundCorners>, String> {
+        let pairs = [
+            ("top left", &self.top_left_lat, &self.top_left_lon),
+            ("top right", &self.top_right_lat, &self.top_right_lon),
+            ("bottom right", &self.bottom_right_lat, &self.bottom_right_lon),
+            ("bottom left", &self.bottom_left_lat, &self.bottom_left_lon),
+        ];
+        if pairs
+            .iter()
+            .all(|(_, lat, lon)| lat.trim().is_empty() && lon.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        let mut corners = Vec::new();
+        for (name, lat, lon) in pairs {
+            if lat.trim().is_empty() || lon.trim().is_empty() {
+                return Err(format!(
+                    "the {name} corner needs both a latitude and a longitude"
+                ));
+            }
+            let lat = lat.trim().parse::<f64>().map_err(|_| {
+                format!("the {name} corner's latitude is not a number")
+            })?;
+            let lon = lon.trim().parse::<f64>().map_err(|_| {
+                format!("the {name} corner's longitude is not a number")
+            })?;
+            corners.push(crate::ground::GroundCorner::new(lat, lon));
+        }
+        Ok(Some(crate::ground::GroundCorners::new(
+            corners[0], corners[1], corners[2], corners[3],
+        )))
+    }
+
+    /// Fill these fields from a record, or clear them.
+    fn seed(&mut self, record: Option<&crate::ground::GroundRecord>) {
+        *self = Self::default();
+        let Some(record) = record else {
+            return;
+        };
+        self.name = record.name.clone();
+        let Some(corners) = record.corners else {
+            return;
+        };
+        let a = corners.all();
+        let put = |slot: &mut String, value: f64| *slot = format!("{value:.6}");
+        put(&mut self.top_left_lat, a[0].lat);
+        put(&mut self.top_left_lon, a[0].lon);
+        put(&mut self.top_right_lat, a[1].lat);
+        put(&mut self.top_right_lon, a[1].lon);
+        put(&mut self.bottom_right_lat, a[2].lat);
+        put(&mut self.bottom_right_lon, a[2].lon);
+        put(&mut self.bottom_left_lat, a[3].lat);
+        put(&mut self.bottom_left_lon, a[3].lon);
+    }
 }
 
 /// A message being composed, as the comms surface edits it.
@@ -46620,7 +47639,8 @@ pub fn run_replay(dir: String, burst_ms: u64, looping: bool) {
         std::boxed::Box::new(|| None),
         std::boxed::Box::new(|| None),
         // The chain read has no room behind it either: a replay holds no
-        // composer.
+        // composer, and no chart of its own.
+        std::boxed::Box::new(|| None),
         std::boxed::Box::new(|| None),
         // The replay has no room behind it: a PNG directory is not a
         // preparation card.
@@ -46629,6 +47649,8 @@ pub fn run_replay(dir: String, burst_ms: u64, looping: bool) {
         fixture_roster(),
         125,
         Vec::new(),
+        Vec::new(),
+        None,
         SessionView::default(),
         FleetTaxonomy::default(),
         BTreeMap::new(),
@@ -46668,12 +47690,18 @@ pub fn run(
     // The room's own movement: the preparation card polls it, because
     // readiness is other people's doing and Minos publishes no event for it.
     mut preparation_feed: PreparationFeed,
+    mut ground_feed: GroundFeed,
     order_tx: OrderSink,
     roster: Vec<RosterRow>,
     roster_total: usize,
     // The games the account can see, read before the window opens: the
     // launcher's history on a launch that holds nothing.
     initial_sessions: Vec<SessionRow>,
+    // The custom grounds this machine holds, and the one the map was asked to
+    // draw before the window opened. The binary built the first style; the
+    // shell needs the records for the panel and for the camera's clamp.
+    grounds: Vec<crate::ground::GroundRecord>,
+    ground: Option<crate::ground::GroundRecord>,
     session: SessionView,
     fleet_tax: FleetTaxonomy,
     unit_taxonomy: BTreeMap<i64, crate::embark::HullTaxonomy>,
@@ -46771,6 +47799,8 @@ pub fn run(
                     order_tx,
                     library_path,
                     settings_path,
+                    grounds,
+                    ground,
                 );
                 // The published figures, read once off the store's mirror. The
                 // details panel shows them, and a panel that asked the server
@@ -46838,6 +47868,7 @@ pub fn run(
             let drag_drain = entity.clone();
             let control_drain = entity.clone();
             let preparation_drain = entity.clone();
+            let ground_drain = entity.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 loop {
                     cx.background_executor()
@@ -46863,6 +47894,7 @@ pub fn run(
                     // here, once the throttle allows.
                     let _ = cx.update(|app| {
                         drag_drain.update(app, |root: &mut IslandDemo, cx| {
+                            root.settle_ground_home(cx);
                             root.flush_map(cx);
                             // The control plane hears about the exercise from
                             // the same tick: the shell owns the roster, and a
@@ -47139,6 +48171,15 @@ pub fn run(
                             embarked_drain.update(app, |root: &mut IslandDemo, cx| {
                                 root.apply_embarked(outcome);
                                 cx.notify();
+                            })
+                        });
+                    }
+                    // THE CHART: a file operation's record, or the map
+                    // thread's sentence when a chart could not be drawn.
+                    if let Some(event) = ground_feed() {
+                        let _ = cx.update(|app| {
+                            ground_drain.update(app, |root: &mut IslandDemo, cx| {
+                                root.apply_ground_event(event, cx);
                             })
                         });
                     }
@@ -50477,6 +51518,8 @@ mod tests {
             tx,
             path,
             None,
+            Vec::new(),
+            None,
         )
     }
 
@@ -50841,6 +51884,8 @@ mod tests {
                 tx,
                 std::env::temp_dir().join("tfg-library-test-staged.json"),
                 None,
+                Vec::new(),
+                None,
             )
         });
         let writes = cx.update(|_window, app| {
@@ -50883,6 +51928,8 @@ mod tests {
                 session,
                 tx,
                 std::env::temp_dir().join("tfg-library-test-twice.json"),
+                None,
+                Vec::new(),
                 None,
             )
         });
@@ -58465,6 +59512,136 @@ mod tests {
             view.update(app, |demo, _| demo.session.people[0].role = "Commando".to_string())
         });
         assert!(!cx.update(|_window, app| view.read(app).comms_is_staff()));
+    }
+
+    /// The ground card's fields: four corners or none, and a coordinate that
+    /// is not a number is a sentence rather than a zero.
+    #[gpui::test]
+    fn the_corner_fields_parse_four_corners_or_none(cx: &mut gpui::TestAppContext) {
+        let _ = cx;
+        let mut fields = GroundFields::default();
+        assert_eq!(fields.corners(), Ok(None), "empty is uncalibrated, not wrong");
+
+        fields.top_left_lat = "-6".to_string();
+        assert!(
+            fields.corners().is_err(),
+            "half a corner is a sentence, not a guess"
+        );
+
+        fields.top_left_lon = "106".to_string();
+        fields.top_right_lat = "south".to_string();
+        fields.top_right_lon = "108".to_string();
+        match fields.corners() {
+            Err(why) => assert!(why.contains("not a number"), "{why}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+
+        let mut fields = GroundFields::default();
+        for (slot, value) in [
+            (&mut fields.top_left_lat, "-6.0"),
+            (&mut fields.top_left_lon, "106.0"),
+            (&mut fields.top_right_lat, "-6.0"),
+            (&mut fields.top_right_lon, "108.0"),
+            (&mut fields.bottom_right_lat, "-7.0"),
+            (&mut fields.bottom_right_lon, "108.0"),
+            (&mut fields.bottom_left_lat, "-7.0"),
+            (&mut fields.bottom_left_lon, "106.0"),
+        ] {
+            *slot = value.to_string();
+        }
+        let corners = fields.corners().expect("four corners").expect("some");
+        assert_eq!(corners.top_left, crate::ground::GroundCorner::new(-6.0, 106.0));
+        assert_eq!(corners.bottom_right, crate::ground::GroundCorner::new(-7.0, 108.0));
+    }
+
+    /// A camera that would leave a custom chart comes back onto it, and its
+    /// zoom cannot go below the one that covers the frame — the one place the
+    /// ground clamps the camera, which every gesture funnels through.
+    #[gpui::test]
+    fn the_camera_is_held_on_a_custom_ground(cx: &mut gpui::TestAppContext) {
+        let corners = crate::ground::GroundCorners::new(
+            crate::ground::GroundCorner::new(-6.0, 106.0),
+            crate::ground::GroundCorner::new(-6.0, 108.0),
+            crate::ground::GroundCorner::new(-7.0, 108.0),
+            crate::ground::GroundCorner::new(-7.0, 106.0),
+        );
+        let record = crate::ground::GroundRecord {
+            slug: "nautical-jakarta".to_string(),
+            name: "Nautical Jakarta".to_string(),
+            corners: Some(corners),
+            image_width: 1024,
+            image_height: 768,
+            source_name: "chart.png".to_string(),
+            imported_at: String::new(),
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let session = SessionView::default();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            let mut demo = IslandDemo::new(fixture_roster(), 8, 0, session, tx);
+            demo.ground = Some(record);
+            demo.map_dims = (800.0, 600.0);
+            demo.map_px = (800, 600);
+            demo
+        });
+        // A centre off the chart is pulled back onto it, and a zoom below the
+        // cover zoom is raised to it.
+        let ((lat, lon), zoom) = cx.update(|_window, app| {
+            view.read(app).clamp_camera((10.0, 10.0), 1.0)
+        });
+        assert!(lat <= -6.0 && lat >= -7.0, "{lat}");
+        assert!(lon >= 106.0 && lon <= 108.0, "{lon}");
+        let floor = cx.update(|_window, app| {
+            let demo = view.read(app);
+            demo.ground_corners().expect("corners").fit_zoom((800.0, 600.0))
+        });
+        assert!((zoom - floor).abs() < 1e-9, "the cover zoom is the floor");
+
+        // The standard chart keeps the console's own world clamp.
+        cx.update(|_window, app| view.update(app, |demo, _| demo.ground = None));
+        let (_, zoom) = cx.update(|_window, app| view.read(app).clamp_camera((0.0, 0.0), 1.0));
+        assert_eq!(zoom, ZOOM_MIN);
+    }
+
+    /// A swap the map could not draw puts the CLAIM back: the panel must not
+    /// say a chart is in force while the map draws another.
+    #[gpui::test]
+    fn a_refused_swap_restores_the_chart_in_force(cx: &mut gpui::TestAppContext) {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            IslandDemo::new(fixture_roster(), 8, 0, SessionView::default(), tx)
+        });
+        let record = |slug: &str| crate::ground::GroundRecord {
+            slug: slug.to_string(),
+            name: slug.to_uppercase(),
+            corners: None,
+            image_width: 10,
+            image_height: 10,
+            source_name: String::new(),
+            imported_at: String::new(),
+        };
+        cx.update(|_window, app| {
+            view.update(app, |demo, _| {
+                demo.ground = Some(record("second"));
+                demo.ground_prev = Some(record("first"));
+            })
+        });
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| {
+                demo.apply_ground_event(
+                    crate::ground::GroundEvent::Refused("the chart could not be drawn".into()),
+                    cx,
+                );
+            })
+        });
+        let (slug, why) = cx.update(|_window, app| {
+            let demo = view.read(app);
+            (
+                demo.ground.as_ref().map(|g| g.slug.clone()),
+                demo.ground_status.text().to_string(),
+            )
+        });
+        assert_eq!(slug.as_deref(), Some("first"), "the claim follows the picture");
+        assert!(why.contains("could not be drawn"), "{why}");
     }
 
     /// And it is SILENT outside execution — the rule the server enforces,

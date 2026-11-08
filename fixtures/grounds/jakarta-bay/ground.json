@@ -1,0 +1,26 @@
+{
+  "slug": "jakarta-bay",
+  "name": "Jakarta Bay",
+  "corners": {
+    "top_left": {
+      "lat": -6.0,
+      "lon": 106.0
+    },
+    "top_right": {
+      "lat": -6.0,
+      "lon": 108.0
+    },
+    "bottom_right": {
+      "lat": -7.33,
+      "lon": 108.0
+    },
+    "bottom_left": {
+      "lat": -7.33,
+      "lon": 106.0
+    }
+  },
+  "image_width": 1024,
+  "image_height": 768,
+  "source_name": "jakarta-bay.png",
+  "imported_at": "2026-11-08T10:00:00+07:00"
+}
