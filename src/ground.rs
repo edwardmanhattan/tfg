@@ -618,19 +618,32 @@ impl GroundRecord {
 /// its own with an UNCALIBRATED record.
 ///
 /// The caps are the operator's protection and the renderer's: a 12000-px scan
-/// is downscaled rather than refused, a file past 40 MB or 40 MP is refused
+/// is downscaled rather than refused, a file past 24 MB or 16 MP is refused
 /// with a sentence, and a file that is not an image answers the same way.
 /// Nothing is written until the picture has decoded — a half-imported ground
 /// in the list would be a chart that cannot be drawn.
+///
+/// THE NUMBERS ARE MEASURED NOW, not guessed. `examples/ground_caps.rs` imports
+/// a chart at the cap and drives the renderer with it; on this machine
+/// (RTX 2050, debug build) an 8192 x 4880 chart — the old cap — cost a 160 MB
+/// texture upload, **1109 MB peak RSS**, 578 MB steady, and 86–95 ms a frame
+/// while it was drawn. The console is one of several programs on a watch
+/// officer's machine, and it is not the one that should be holding a gigabyte.
+///
+/// The tile pipeline is the honest yardstick: a screenful at the working zoom
+/// is about 3000 x 2000 px of raster, so a chart at 4096 on its long edge has
+/// more detail than the console can put on a screen — a 2° chart at 4096 px is
+/// 54 m/px at the equator against the tiles' 76 m/px at z11 — while a 16 MP
+/// import peaks around 150 MB and a 40 MB texture.
 pub fn import_image(path: &Path, grounds_dir: &Path) -> Result<GroundRecord, String> {
-    const MAX_BYTES: u64 = 40 * 1024 * 1024;
-    const MAX_EDGE: u32 = 8192;
-    const MAX_PIXELS: u64 = 40_000_000;
+    const MAX_BYTES: u64 = 24 * 1024 * 1024;
+    const MAX_EDGE: u32 = 4096;
+    const MAX_PIXELS: u64 = 16_000_000;
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
     if meta.len() > MAX_BYTES {
         return Err(format!(
-            "that file is {} MB; the console takes 40 MB",
+            "that file is {} MB; the console takes 24 MB",
             meta.len() / (1024 * 1024)
         ));
     }
@@ -645,7 +658,7 @@ pub fn import_image(path: &Path, grounds_dir: &Path) -> Result<GroundRecord, Str
     let (w0, h0) = (img.width(), img.height());
     if u64::from(w0) * u64::from(h0) > MAX_PIXELS {
         return Err(format!(
-            "that image is {w0} x {h0}; the console takes 40 megapixels"
+            "that image is {w0} x {h0}; the console takes 16 megapixels"
         ));
     }
     if w0 > MAX_EDGE || h0 > MAX_EDGE {
@@ -1086,6 +1099,46 @@ mod tests {
         let refused = import_image(&junk, &dir).expect_err("refused");
         assert!(refused.contains("not an image"), "{refused}");
         assert_eq!(GroundRecord::list(&dir).len(), 2, "nothing half-imported");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The caps are a sentence and a downscale, not a guess: a picture past the
+    /// megapixel ceiling is REFUSED (nothing is written), and one that is only
+    /// too LONG is downscaled to the edge rather than thrown away, because a
+    /// panoramic strip of coast is a real chart.
+    #[test]
+    fn the_caps_refuse_what_is_too_big_and_downscale_what_is_only_too_long() {
+        let dir = std::env::temp_dir().join(format!(
+            "tfg-ground-caps-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("grounds dir");
+
+        // 4200 x 4000 is 16.8 megapixels: past the ceiling (16 MP), and past
+        // the edge too — but the ceiling is what answers, because a picture
+        // that big is a picture that will cost a second of import.
+        let mut wide = image::RgbaImage::new(4200, 4000);
+        wide.put_pixel(10, 10, image::Rgba([255, 0, 0, 255]));
+        let big = dir.join("big.png");
+        wide.save(&big).expect("save big");
+        let refused = import_image(&big, &dir).expect_err("refused");
+        assert!(refused.contains("16 megapixels"), "{refused}");
+        assert!(!GroundRecord::list(&dir).iter().any(|g| g.slug == "big"));
+
+        // A 5000 x 100 strip is 0.5 megapixels and 5000 on its long edge: it is
+        // downscaled to the edge and kept.
+        let mut strip = image::RgbaImage::new(5000, 100);
+        strip.put_pixel(10, 10, image::Rgba([0, 255, 0, 255]));
+        let long = dir.join("strip.png");
+        strip.save(&long).expect("save strip");
+        let record = import_image(&long, &dir).expect("imported");
+        assert_eq!(record.image_width, 4096, "downscaled to the edge");
+        assert!(record.image_height < 100);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

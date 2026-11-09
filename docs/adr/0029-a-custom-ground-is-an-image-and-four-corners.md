@@ -125,11 +125,40 @@ console's own z11 is three grid lines and no picture.
 ### A ground is this machine's, and it lives here
 
 `data_dir/maps/grounds/<slug>/` holds `image.png` and `ground.json`;
-`settings.json` names the one in force. The panel imports a picture (dropped or
-typed), reads its own orientation, holds it to the caps (40 MB, 40 MP, long edge
-8192 — a bigger scan is downscaled, not refused), re-encodes PNG, and writes an
+`settings.json` names the one in force. The panel imports a picture (chosen, dropped or
+typed), reads its own orientation, holds it to the caps (24 MB, 16 MP, long edge
+4096 — a longer scan is downscaled, not refused), re-encodes PNG, and writes an
 **uncalibrated** record: a picture with no corners is a real state, and it is
 not drawable.
+
+**The caps are measured, not guessed.** `examples/ground_caps.rs` imports a
+chart at the ceiling and drives the renderer with it. At the first ceiling
+(40 MB / 40 MP / 8192 px) an 8192 x 4880 chart cost a **160 MB texture upload,
+1109 MB peak resident and 578 MB steady**, and 86–95 ms a frame while drawn
+(debug build, RTX 2050). The console is one program on a watch officer's
+machine and it is not the one that should hold a gigabyte for a picture.
+
+The yardstick is the pipeline it sits beside: a screenful of the standard chart
+at the working zoom is about 3000 x 2000 px of raster, so 4096 on the long edge
+already carries more detail than the console can put on a screen — a 2° chart
+at 4096 px is 54 m/px against the tiles' 76 m/px at z11 — and a 16 MP import
+peaks near 150 MB with a 40 MB texture. Anything longer is downscaled rather
+than refused, because a panoramic strip of coast is a real chart.
+
+### A turned scan is turned at import, not by the placement
+
+The placement is a point and two scales in world pixels; it has no angle, and
+giving it one would mean a rotated quad in the camera's arithmetic and in every
+hit test that reads a pixel back to a position. So a chart that arrives turned
+is **turned once, at import**: quarter turns (0/90/180/270) applied to the
+picture itself, which is an exact pixel permutation — no resampling, no loss,
+and the record's width and height swap with it. An arbitrary angle is refused
+with the sentence that says to straighten it in any editor: a scan at 3° off is
+a scan somebody should re-make, and resampling a chart to fit an angle blurs
+the very coastline the operator is checking.
+
+The quarter-turn control is a UI slice not yet built; the decision is recorded
+here so that whoever builds it does not add an angle to the placement.
 
 ### The wall keeps the standard chart
 
