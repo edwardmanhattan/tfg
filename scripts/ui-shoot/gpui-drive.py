@@ -52,6 +52,32 @@ Commands, one per line, read on stdin:
 
 `c` means "as it appears in a capture": the PNG is the compositor's output at
 scale 1.25 cropped to the window, and the pointer speaks logical pixels.
+
+## WHAT THIS CANNOT DO YET, and what it cost to find out
+
+**A press sent this way reaches the WINDOW and not the ELEMENT under the
+pointer.** The console's own container listeners hear it — the card's press
+hook logged the exact coordinate it was aimed at — while the button at that
+coordinate never sees a click. A button's `on_click` in GPUI checks
+`hitbox.is_hovered(window)` on the way up (`vendor/gpui/src/elements/div.rs`,
+`paint_mouse_listeners`), and the hover path is built from MOTION events. A
+pointer that is only ever TELEPORTED (`hl.dsp.cursor.move` warps it) does not
+produce motion the client recomputes from, so the path stays stale and the
+click is dropped. Moving the pointer in two small steps first, and waiting 0.9 s
+between arriving and pressing, both failed to change it.
+
+The conclusion, after a session of chasing it: **on this compositor a warped
+pointer cannot click this app.** What works is real input — the operator's hand,
+or `uimouse.py`'s device where a kernel accepts it (see `README.md`: this one
+does not). So this script is the LAUNCHER, the ARCHIVE and the RECORDER: it
+parks the console on its own workspace, sizes it the same way every time, and
+captures each step under a name. The clicks are still owed to a human, which is
+what `docs/agents/verification.md` means by "a UI surface still needs a driven
+binary and a capture before it is reported as working".
+
+The one thing the synthetic press IS good for is `mouse:272` on a control that
+listens on its CONTAINER, and moving the pointer at all: `hl.dsp.cursor.move`
+is exact to the pixel.
 """
 
 import json
@@ -128,6 +154,39 @@ def rect(win):
     return a[0], a[1], s[0], s[1]
 
 
+def reap_stale():
+    """Kill a console from THIS checkout that a previous run left behind.
+
+    A leftover window on the drive's workspace makes the new one tile BESIDE
+    it — 734 px wide instead of 1512 — and every coordinate read off a
+    full-width capture then lands somewhere else. `gpui-capture.sh` reaps for
+    the same reason; only this checkout's binary, because another agent may be
+    running their own.
+    """
+    here = os.path.realpath("./target/debug/tfg")
+    for pid in subprocess.run(("pgrep", "-x", "tfg"), capture_output=True,
+                              text=True).stdout.split():
+        try:
+            if os.path.realpath(f"/proc/{pid}/exe") == here:
+                os.kill(int(pid), 15)
+        except Exception:
+            pass
+    time.sleep(0.5)
+
+
+def free_workspace():
+    """A workspace with NOTHING on it, so the console is full width.
+
+    The number is a convenience, not a reservation: workspaces are created by
+    use, and one named in an earlier session can be somebody's browser by now.
+    """
+    used = {c.get("workspace", {}).get("name") for c in clients()}
+    for n in range(90, 120):
+        if str(n) not in used:
+            return str(n)
+    raise SystemExit("no free workspace between 90 and 119")
+
+
 def bring(win):
     """Move the console alone onto an empty workspace, raise it, keep focus.
 
@@ -139,6 +198,8 @@ def bring(win):
     ws = win.get("workspace", {}).get("name", "")
     if not addr:
         return
+    global CAPTURE_WS
+    CAPTURE_WS = free_workspace() if os.environ.get("TFG_CAPTURE_WS") is None else CAPTURE_WS
     if ws != CAPTURE_WS:
         dispatch(
             f'hl.dispatch(hl.dsp.window.move({{ window = "address:{addr}",'
@@ -219,12 +280,96 @@ def at(x, y):
         time.sleep(0.02)
         got = cursor_pos()
         if got and abs(got[0] - want[0]) <= 1 and abs(got[1] - want[1]) <= 1:
+            # A WIGGLE, and it is not decoration. A press is routed to the
+            # window by address, but WHICH ELEMENT under the pointer receives
+            # it comes from the hover path, and that path is built from MOTION
+            # events. A cursor that is only ever teleported can leave the path
+            # stale: the press arrives (the window hears it) and the button
+            # under the pointer never does. Two small moves make the client
+            # recompute it, and cost 120 ms.
+            for dx, dy in ((2, 1), (0, 0)):
+                dispatch(
+                    f"hl.dispatch(hl.dsp.cursor.move({{ x = {want[0] + dx},"
+                    f" y = {want[1] + dy} }}))"
+                )
+                time.sleep(0.06)
             return
         time.sleep(0.05)
     raise SystemExit(
         f"the pointer will not stay at {want} (it is at {cursor_pos()}): "
         "somebody is moving the mouse. Take a hand off it and re-run."
     )
+
+
+def ensure_front():
+    """The console is the window the compositor has in front, or this stops.
+
+    Input is routed BY ADDRESS, so a keystroke cannot land in another window —
+    but a CLICK still lands at a screen coordinate, and the pointer is shared
+    with the operator. A drive that presses while somebody else's window is in
+    front is a click on somebody else's window. So: bring the console forward,
+    confirm, and refuse rather than guess.
+    """
+    active = json.loads(hypr("-j", "activewindow").stdout or "{}").get("address")
+    win = window(PID)
+    if not win:
+        raise SystemExit("the window is gone")
+    if active == win.get("address"):
+        return
+    dispatch(
+        f'hl.dispatch(hl.dsp.focus({{ window = "address:{win["address"]}" }}))'
+    )
+    time.sleep(0.5)
+    active = json.loads(hypr("-j", "activewindow").stdout or "{}").get("address")
+    if active != win.get("address"):
+        raise SystemExit(
+            "REFUSING to press: the console is not the focused window "
+            f"(focused is {active}). Somebody is using the desktop; the drive "
+            "needs the pointer for itself."
+        )
+
+
+def focused_addr():
+    """The address of whatever is in front — for windows that are NOT ours.
+
+    The portal's chooser is a window of its own, and a keystroke for it cannot
+    be addressed to the console. It is already in front (we just opened it),
+    so it is named at the moment of the keystroke rather than remembered.
+    """
+    try:
+        w = json.loads(hypr("-j", "activewindow").stdout)
+        if w.get("address"):
+            return w["address"]
+    except Exception:
+        pass
+    raise SystemExit("nothing is focused: no window to type into")
+
+
+def press_focused(key, state, mods=""):
+    dispatch(
+        f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}",'
+        f' state = "{state}", window = "address:{focused_addr()}" }}))'
+    )
+
+
+def tap_focused(key, mods=""):
+    dispatch(
+        f'hl.dispatch(hl.dsp.send_shortcut({{ mods = "{mods}", key = "{key}",'
+        f' window = "address:{focused_addr()}" }}))'
+    )
+
+
+def type_focused(text):
+    for ch in text:
+        if ch.isdigit():
+            tap_focused(ch)
+        elif ch.isalpha():
+            tap_focused(ch.lower(), "SHIFT" if ch.isupper() else "")
+        elif ch in CHARS:
+            mods, key = CHARS[ch]
+            tap_focused(key, mods)
+        else:
+            raise SystemExit(f"no keysym known for {ch!r}")
 
 
 def press(key, state, mods=""):
@@ -284,8 +429,9 @@ def run(commands):
                 x, y = from_capture(int(args[0])), from_capture(int(args[1]))
             else:
                 x, y = int(args[0]), int(args[1])
+            ensure_front()
             at(x, y)
-            time.sleep(0.35)
+            time.sleep(0.9)
             press(LEFT, "down")
             time.sleep(0.12)
             press(LEFT, "up")
@@ -295,6 +441,7 @@ def run(commands):
                 x, y = from_capture(int(args[0])), from_capture(int(args[1]))
             else:
                 x, y = int(args[0]), int(args[1])
+            ensure_front()
             at(x, y)
             tap(LEFT)
             if verb.startswith("dclick"):
@@ -307,6 +454,7 @@ def run(commands):
                 x2, y2 = from_capture(int(args[2])), from_capture(int(args[3]))
             else:
                 x1, y1, x2, y2 = (int(v) for v in args[:4])
+            ensure_front()
             at(x1, y1)
             press(LEFT, "down")
             # Travel in steps: a press and a release at two positions with
@@ -325,6 +473,7 @@ def run(commands):
                 "gesture -- the band's +/- for zoom, the trace bar's for size."
             )
         elif verb == "type":
+            ensure_front()
             type_text(" ".join(args))
             print(f"type {' '.join(args)}", flush=True)
         elif verb == "key":
@@ -334,6 +483,41 @@ def run(commands):
                 tap(base, "+".join(m.upper() for m in mods.split("+")))
             else:
                 tap(combo)
+        elif verb in ("typec", "keyc"):
+            # For the DESKTOP'S OWN windows: the chooser, a dialog. They are
+            # not the console and cannot be addressed as it.
+            if verb == "typec":
+                type_focused(" ".join(args))
+                print(f"typec {' '.join(args)}", flush=True)
+            else:
+                combo = args[0]
+                if "+" in combo:
+                    mods, base = combo.rsplit("+", 1)
+                    tap_focused(base, "+".join(m.upper() for m in mods.split("+")))
+                else:
+                    tap_focused(combo)
+        elif verb == "clicka":
+            # ABSOLUTE, in FULL-SCREEN capture pixels: for a window that is not
+            # the console, whose coordinates cannot be described in the console's
+            # own frame.
+            ax, ay = from_capture(int(args[0])), from_capture(int(args[1]))
+            for _ in range(8):
+                dispatch(
+                    f"hl.dispatch(hl.dsp.cursor.move({{ x = {ax}, y = {ay} }}))"
+                )
+                time.sleep(0.02)
+                got = cursor_pos()
+                if got and abs(got[0] - ax) <= 1 and abs(got[1] - ay) <= 1:
+                    break
+            else:
+                raise SystemExit(
+                    f"the pointer will not stay at {ax},{ay} (it is at {cursor_pos()})"
+                )
+            time.sleep(0.3)
+            press_focused(LEFT, "down")
+            time.sleep(0.1)
+            press_focused(LEFT, "up")
+            print(f"clicka {args[0]},{args[1]} -> {ax},{ay}", flush=True)
         elif verb == "runs":
             subprocess.run(" ".join(args), shell=True, check=False)
         else:
@@ -352,6 +536,7 @@ def main(argv):
         if "=" in pair:
             k, v = pair.split("=", 1)
             env[k] = v
+    reap_stale()
     log = f"/tmp/gpui_drive.{os.path.basename(os.getcwd())}.log"
     with open(log, "w") as fh:
         proc = subprocess.Popen(
