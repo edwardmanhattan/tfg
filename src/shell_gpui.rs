@@ -1043,6 +1043,15 @@ struct IslandDemo {
     /// The import's path, typed or dropped.
     ground_path: String,
     ground_status: Status,
+    /// The chart's picture for the card, by the slug it belongs to. One at a
+    /// time: the card edits one ground.
+    ground_preview: Option<(String, std::sync::Arc<gpui::RenderImage>)>,
+    /// The slug whose picture has been asked for, so the ask is single-flight
+    /// — a per-frame request would be one decode per frame.
+    ground_preview_asked: Option<String>,
+    /// Pictures the card has finished with, retired at the top of the frame:
+    /// dropping one needs the window, exactly as the turned hulls do.
+    ground_preview_retired: Vec<std::sync::Arc<gpui::RenderImage>>,
     /// THE PANEL'S NINE FIELDS: the eight corner coordinates in image order
     /// (lat, lon each) and the name. Parsed on SAVE — a coordinate that cannot
     /// be read must not become a zero.
@@ -4595,6 +4604,9 @@ impl IslandDemo {
             // `TFG_GROUND_PANEL=1` opens the chart card for a headless
             // capture, the same seed-the-state precedent as the comms island.
             ground_open: std::env::var("TFG_GROUND_PANEL").as_deref() == Ok("1"),
+            ground_preview: None,
+            ground_preview_asked: None,
+            ground_preview_retired: Vec::new(),
             comms_open_id: seeded_comms_memo(),
             comms_composing: seeded_comms_compose(),
             comms_pane_reading: false,
@@ -5657,6 +5669,15 @@ impl IslandDemo {
                     kit::MUTED_INK,
                 )),
         );
+        // THE CHART AND ITS CORNERS, SIDE BY SIDE, and that pairing is the
+        // whole point of the card: a georeference is read OFF the picture, so
+        // the picture is in front of the operator while the numbers are typed.
+        let mut corners_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .flex_1()
+            .min_w_0();
         // The four corners, clockwise from the top left — the SAME order the
         // image source takes, so a corner is never named one thing here and
         // another on the wire.
@@ -5669,7 +5690,7 @@ impl IslandDemo {
         .into_iter()
         .enumerate()
         {
-            body = body.child(
+            corners_col = corners_col.child(
                 div()
                     .id(("ground-corner", i))
                     .flex()
@@ -5726,7 +5747,7 @@ impl IslandDemo {
                         .w_full()
                         .child(kit::machine(
                             format!(
-                                "{:.1} km x {:.1} km on the ground \u{00b7} {:.1} m/px across, {:.1} m/px down",
+                                "{:.1} x {:.1} km on the ground \u{00b7} {:.1}/{:.1} m/px",
                                 east_west / 1000.0,
                                 north_south / 1000.0,
                                 mx,
@@ -5756,7 +5777,54 @@ impl IslandDemo {
                 }
             }
         }
-        body = body.child(readout);
+        corners_col = corners_col.child(readout);
+
+        // The picture, as the card's own well: the whole chart, contained, so
+        // its graticule can be read while the corners are typed.
+        let mut picture = div()
+            .id("ground-picture")
+            .w(px(300.0))
+            .h(px(232.0))
+            .flex_shrink_0()
+            .bg(rgba(DEEP_WELL))
+            .border(px(kit::EDGE_WIDTH))
+            .border_color(rgba(kit::EDGE_INK))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center();
+        match self.ground_preview.as_ref() {
+            Some((slug, image)) if *slug == pick.slug => {
+                picture = picture
+                    .child(img(image.clone()).w_full().h_full().object_fit(ObjectFit::Contain));
+            }
+            _ => {
+                picture = picture.child(kit::remark("reading the picture\u{2026}", kit::MUTED_INK));
+            }
+        }
+        // TWO COLUMNS WHEN THE CARD HAS THE ROOM FOR THEM, one when it does
+        // not: 300 points of picture beside a row of eight fields needs about
+        // 750, and a card forced narrower than that would run its numbers off
+        // the edge.
+        let room = self.last_viewport.0 >= 820.0;
+        body = body.child(if room {
+            div()
+                .flex()
+                .flex_row()
+                .items_start()
+                .gap(px(12.0))
+                .w_full()
+                .child(picture)
+                .child(corners_col)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w_full()
+                .child(picture)
+                .child(corners_col)
+        });
 
         let calibrated = pick.corners.is_some();
         let status = self.ground_status.clone();
@@ -6058,6 +6126,32 @@ impl IslandDemo {
         ))
     }
 
+    /// Ask for the chart's picture when the card is up and holding a record
+    /// whose picture it does not have.
+    ///
+    /// Single-flight and once per slug: a decode is not free, and a surface
+    /// that asked per frame would decode a chart sixty times a second.
+    fn note_ground_preview(&mut self) {
+        if !self.ground_open {
+            return;
+        }
+        let Some(slug) = self.ground_pick.as_ref().map(|g| g.slug.clone()) else {
+            return;
+        };
+        if self.ground_preview_asked.as_deref() == Some(slug.as_str()) {
+            return;
+        }
+        if self
+            .ground_preview
+            .as_ref()
+            .is_some_and(|(have, _)| *have == slug)
+        {
+            return;
+        }
+        self.ground_preview_asked = Some(slug.clone());
+        let _ = self.order_tx.send(ToBinary::ReadGroundPicture { slug });
+    }
+
     /// Re-fit the chart once the window has told the console how big it is.
     ///
     /// The construction-time fit uses the DESIGN size (800x600): the window's
@@ -6107,6 +6201,8 @@ impl IslandDemo {
         self.ground_fields.seed(record.as_ref());
         self.ground_pick = record;
         self.ground_status = Status::default();
+        // The card asks for the new pick's picture on the next frame.
+        self.ground_preview_asked = None;
     }
 
     /// Ask the binary for one picture as a new ground.
@@ -6272,6 +6368,29 @@ impl IslandDemo {
                     self.ground_status = Status::good("removed".to_string());
                 }
             },
+            crate::ground::GroundEvent::Picture {
+                slug,
+                width,
+                height,
+                mut rgba,
+            } => {
+                // The card keeps one picture, and the answer is only this
+                // card's if it is the chart being edited.
+                if self.ground_pick.as_ref().map(|g| g.slug.clone()).as_deref() != Some(&slug) {
+                    return;
+                }
+                crate::map_gate::swizzle_rgba_to_bgra(&mut rgba);
+                let Some(buffer) = image::RgbaImage::from_raw(width, height, rgba) else {
+                    return;
+                };
+                let image = std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
+                    buffer,
+                )]));
+                if let Some((_, old)) = self.ground_preview.take() {
+                    self.ground_preview_retired.push(old);
+                }
+                self.ground_preview = Some((slug, image));
+            }
             crate::ground::GroundEvent::Refused(why) => {
                 self.ground = self.ground_prev.take();
                 self.save_settings();
@@ -39425,6 +39544,9 @@ impl IslandDemo {
         for image in std::mem::take(&mut self.turned_retired) {
             cx.drop_image(image, Some(window));
         }
+        for image in std::mem::take(&mut self.ground_preview_retired) {
+            cx.drop_image(image, Some(window));
+        }
         // The helm's instruments settle on their own clock, not on the map's:
         // the map's frame is a frame every half second on a software
         // rasteriser, and a needle that moves in half-second steps is not
@@ -43875,6 +43997,10 @@ pub enum ToBinary {
     /// the binary wrote, so the panel edits what is on disk rather than what a
     /// second copy in the UI believes.
     ImportGround { path: String },
+    /// THE CHART'S PICTURE, for the card to draw: a georeference is read off
+    /// the picture, so the form shows it. Answered on the ground feed with a
+    /// scaled RGBA copy, named by slug so a stale answer is dropped.
+    ReadGroundPicture { slug: String },
     /// WRITE ONE GROUND'S RECORD. The picture is already in its folder — the
     /// import put it there — so a save is the name and the four corners.
     SaveGround { record: crate::ground::GroundRecord },
@@ -47894,6 +48020,7 @@ pub fn run(
                     // here, once the throttle allows.
                     let _ = cx.update(|app| {
                         drag_drain.update(app, |root: &mut IslandDemo, cx| {
+                            root.note_ground_preview();
                             root.settle_ground_home(cx);
                             root.flush_map(cx);
                             // The control plane hears about the exercise from

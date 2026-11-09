@@ -551,6 +551,27 @@ pub fn import_image(path: &Path, grounds_dir: &Path) -> Result<GroundRecord, Str
     Ok(record)
 }
 
+/// A chart's picture, scaled down to something a card can draw.
+///
+/// Decoded with the console's one decoder (orientation and all), then resized
+/// to `max_edge` on its long edge. A 40-megapixel scan is reduced here rather
+/// than in the UI thread's paint, and the scale factor is deliberately generous
+/// — the card shows the whole chart, and the operator's eye does the rest.
+pub fn preview_rgba(path: &Path, max_edge: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let img = crate::picture::decode(&bytes)
+        .ok_or_else(|| format!("{} is not an image this console can read", path.display()))?;
+    let max_edge = max_edge.max(64);
+    let img = if img.width() > max_edge || img.height() > max_edge {
+        img.resize(max_edge, max_edge, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let (w, h) = (img.width(), img.height());
+    Ok((w, h, img.to_rgba8().into_raw()))
+}
+
 /// A folder name no ground already holds.
 fn unique_slug(dir: &Path, base: &str) -> String {
     let base = slugify(base);
@@ -618,6 +639,19 @@ pub enum GroundOp {
 /// One answer the ground panel waits for.
 #[derive(Clone, Debug)]
 pub enum GroundEvent {
+    /// THE PICTURE, small enough for the card to draw.
+    ///
+    /// Georeferencing a chart is reading four corners OFF it, so the card has
+    /// to show the chart: a form of eight numbers over a picture the operator
+    /// cannot see is a form that guesses. The bytes are RGBA, already scaled to
+    /// a card's width, and they name the ground they belong to so an answer
+    /// that overtakes a pick is dropped rather than painted as another chart.
+    Picture {
+        slug: String,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
     /// A file operation answered, with the record it was about (absent for a
     /// delete, which has nothing left to name).
     Record {
@@ -916,6 +950,22 @@ mod tests {
         assert_eq!(GroundRecord::list(&dir).len(), 2, "nothing half-imported");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The panel's preview is the chart, upright and small: a georeference is
+    /// read OFF the picture, so a card that could not show one would be a form
+    /// of eight numbers about something nobody can see.
+    #[test]
+    fn the_preview_is_the_chart_scaled_for_the_card() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/grounds/jakarta-bay/image.png");
+        let (w, h, rgba) = preview_rgba(&source, 320).expect("a preview");
+        assert!(w <= 320 && h <= 320, "{w}x{h}");
+        assert_eq!((w, h), (320, 240), "the chart's own aspect, kept");
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        // Not blank: the fixture's sea has colour in it.
+        assert!(rgba.chunks_exact(4).any(|px| px[2] > 20), "the picture drew");
+        assert!(preview_rgba(Path::new("/nonexistent/x.png"), 320).is_err());
     }
 
     #[test]

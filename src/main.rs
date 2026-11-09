@@ -178,6 +178,16 @@ fn main() {
     let (map_notice_tx, map_notice_rx) = mpsc::channel::<String>();
     let (ground_event_tx, ground_event_rx) = mpsc::channel::<tfg::ground::GroundEvent>();
     let grounds_dir = paths.grounds_dir.clone();
+    // WHERE EACH CHART'S PICTURE LIVES, by slug — the store's own folders, and
+    // the seeded one where `TFG_GROUND` found it. The card asks for a picture
+    // by slug, and a chart it cannot find is a sentence rather than a blank.
+    let mut ground_dirs: std::collections::HashMap<String, std::path::PathBuf> = grounds
+        .iter()
+        .map(|g| (g.slug.clone(), grounds_dir.join(&g.slug)))
+        .collect();
+    if let (Some(record), Some(dir)) = (&active_ground, &active_ground_dir) {
+        ground_dirs.insert(record.slug.clone(), dir.clone());
+    }
 
     // The REAL map thread: the same spawn the egui console uses (U6). It
     // carries raw RGBA; the swizzle to BGRA happens on this side of the
@@ -765,6 +775,7 @@ fn main() {
         let ground_style2 = ground_style_tx.clone();
         let ground_event2 = ground_event_tx.clone();
         let grounds_dir2 = grounds_dir.clone();
+        let ground_dirs2 = ground_dirs.clone();
         let live_ctl2 = live_ctl.clone();
         let wire_ctl2 = wire_ctl_tx.clone();
         let live_event2 = live_event_tx.clone();
@@ -2330,6 +2341,34 @@ fn main() {
                                 }
                             }
                             Err(why) => tfg::ground::GroundEvent::Refused(why),
+                        };
+                        if ground_event2.send(event).is_err() {
+                            return;
+                        }
+                    }
+                    tfg::shell_gpui::ToBinary::ReadGroundPicture { slug } => {
+                        // THE CARD'S PICTURE: a georeference is read off the
+                        // chart, so the form shows it. Scaled here rather than
+                        // in the paint, and named by slug so an answer that
+                        // overtakes a pick is dropped.
+                        let event = match ground_dirs2.get(&slug) {
+                            Some(dir) => {
+                                let path = tfg::ground::GroundRecord::image_in(dir);
+                                match tfg::ground::preview_rgba(&path, 900) {
+                                    Ok((width, height, rgba)) => {
+                                        tfg::ground::GroundEvent::Picture {
+                                            slug,
+                                            width,
+                                            height,
+                                            rgba,
+                                        }
+                                    }
+                                    Err(why) => tfg::ground::GroundEvent::Refused(why),
+                                }
+                            }
+                            None => tfg::ground::GroundEvent::Refused(format!(
+                                "no chart called {slug} on this machine"
+                            )),
                         };
                         if ground_event2.send(event).is_err() {
                             return;

@@ -51,6 +51,15 @@ top of the map thread answers whatever the current chart's bytes are. A swap
 replaces the **bytes** and then loads the new style, so no style can ask for a
 picture that is not there.
 
+### The card shows the chart
+
+A georeference is read OFF the picture, so the GROUND card draws it: the
+binary decodes the stored PNG, scales it to a card's width and answers on the
+ground feed as RGBA, and the card puts it beside the corner fields. Without it
+the operator would be typing coordinates about something the card covers — the
+map behind the modal is dimmed, and an uncalibrated chart is not on the map at
+all. The two columns fold to one when the window is too narrow for both.
+
 ### Four corners, in image order, typed
 
 `top-left`, `top-right`, `bottom-right`, `bottom-left` — the same order the
@@ -132,10 +141,12 @@ and pictures, not cartography). Recorded as a follow-up.
   (`TFG_GROUND=fixtures/grounds/jakarta-bay`): the chart drawn whole at its
   cover zoom with the band reading `JAKARTA BAY`, and the GROUND card with the
   record's corners, its extent (221.2 km × 147.9 km), its resolution
-  (216.0 / 192.6 m/px) and `EXACT`.
-- **Not captured:** a swap driven through the card's own USE verb (the seed
-  opens on the chart, so the swap's pixels come from the spike rather than the
-  window), and the folded/narrow window. Both are owed.
+  (216.0 / 192.6 m/px), `EXACT`, and the chart's own picture beside them.
+- **Not captured, and not driven:** the import path through the card's own
+  controls (type a path, LOAD, read the row appear) — the picture, the record,
+  the preview and the swap are each proven, but nobody has clicked the sequence
+  in one session yet; and a swap driven through USE (the seed opens on the
+  chart, so the swap's pixels come from the spike). Both are owed a drive.
 
 Two tests in this tree fail and are untouched by this change:
 `map_render::tests::quad_bow_follows_the_compass` (a float tolerance) and
