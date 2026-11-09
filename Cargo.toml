@@ -52,6 +52,12 @@ base64 = "0.22"
 # build time on Linux (this host has them); a machine with no audio
 # device at RUNTIME stays silent, never broken.
 rodio = "0.22"
+# THE FILE DIALOG, and it is the DESKTOP'S rather than ours. `rfd` speaks to
+# the XDG desktop portal (`xdg-portal` = pure Rust + ashpd, no GTK linkage),
+# so the console asks the compositor's own chooser and every desktop shows
+# the one its operator already knows. A machine with no portal gets no
+# dialog and the ground card's typed path, which is why that path stays.
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 
 # The console toolkit (ADR-0020, cut over at U8 step 5) — the dependency
 # and its patches, resolved against the shipped crate rather than against

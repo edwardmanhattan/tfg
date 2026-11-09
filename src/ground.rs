@@ -360,6 +360,140 @@ impl GroundCorners {
     }
 }
 
+/// A chart being ALIGNED ON THE MAP, before its corners are written.
+///
+/// **The lightbox method, as arithmetic.** An image can be placed on the earth
+/// by a point and a scale when it is north-up and unstretched — which is what
+/// a scanned chart is — and then the four corners are just the image's own
+/// rectangle projected through that placement. So the operator drags the chart
+/// onto the map and sizes it until its geography lines up with the map's, and
+/// the georeference falls out of the placement rather than being typed.
+///
+/// The placement is held in WORLD pixels at zoom 0, not in screen pixels: the
+/// chart stays glued to the ground while the operator zooms and pans the map
+/// underneath it, which is the whole point of tracing (you align a coastline
+/// at one zoom and check it at another).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroundTrace {
+    /// The image's top-left corner, in world pixels at zoom 0.
+    pub origin: (f64, f64),
+    /// World pixels per image pixel, per axis.
+    ///
+    /// **TWO NUMBERS, because the renderer stretches.** An image source maps
+    /// the picture onto the quad its corners describe, so the x and y scales of
+    /// a recorded chart are already independent — a scan with a distorted
+    /// aspect is a real chart. A trace with one scale could not reproduce the
+    /// corners of the other kind, so it carries the pair and the drag/size
+    /// gestures move them together.
+    pub scale: (f64, f64),
+    /// The picture's own pixel size.
+    pub image: (u32, u32),
+}
+
+impl GroundTrace {
+    /// The trace a chart's own corners describe, when they are a north-up
+    /// rectangle.
+    ///
+    /// `None` for a turned or keystoned set: those have no single origin and
+    /// scale, and starting a trace from one would silently straighten a chart
+    /// the operator had placed carefully.
+    pub fn from_corners(corners: &GroundCorners, image: (u32, u32)) -> Option<Self> {
+        let tl = crate::map_geometry::world_px(corners.top_left.lat, corners.top_left.lon, 0.0);
+        let tr = crate::map_geometry::world_px(corners.top_right.lat, corners.top_right.lon, 0.0);
+        let bl = crate::map_geometry::world_px(
+            corners.bottom_left.lat,
+            corners.bottom_left.lon,
+            0.0,
+        );
+        // North-up within a millionth of a world pixel: the top edge level, the
+        // left edge plumb.
+        if (tl.1 - tr.1).abs() > 1e-9 || (tl.0 - bl.0).abs() > 1e-9 {
+            return None;
+        }
+        let scale = (
+            (tr.0 - tl.0) / image.0.max(1) as f64,
+            (bl.1 - tl.1) / image.1.max(1) as f64,
+        );
+        if !scale.0.is_finite() || !scale.1.is_finite() || scale.0 <= 0.0 || scale.1 <= 0.0 {
+            return None;
+        }
+        Some(Self {
+            origin: tl,
+            scale,
+            image,
+        })
+    }
+
+    /// A trace about half the viewport wide, centred where the map is.
+    ///
+    /// The starting guess for a chart nobody has placed yet: big enough to
+    /// see, small enough to move.
+    pub fn centred(image: (u32, u32), centre: (f64, f64), zoom: f64, viewport: (f64, f64)) -> Self {
+        let per_image_px =
+            (viewport.0.max(64.0) * 0.5) / (2f64.powf(zoom) * image.0.max(1) as f64);
+        let (cx, cy) = crate::map_geometry::world_px(centre.0, centre.1, 0.0);
+        let (w, h) = (
+            image.0.max(1) as f64 * per_image_px,
+            image.1.max(1) as f64 * per_image_px,
+        );
+        Self {
+            origin: (cx - w / 2.0, cy - h / 2.0),
+            scale: (per_image_px, per_image_px),
+            image,
+        }
+    }
+
+    /// The image's size on the world, in world pixels at zoom 0.
+    pub fn world_size(&self) -> (f64, f64) {
+        (
+            self.image.0.max(1) as f64 * self.scale.0,
+            self.image.1.max(1) as f64 * self.scale.1,
+        )
+    }
+
+    /// The image's two opposite corners in world pixels at zoom 0.
+    pub fn world_rect(&self) -> ((f64, f64), (f64, f64)) {
+        let (w, h) = self.world_size();
+        (self.origin, (self.origin.0 + w, self.origin.1 + h))
+    }
+
+    /// The corners this placement implies, in image order.
+    pub fn corners(&self) -> GroundCorners {
+        let (w, h) = self.world_size();
+        let (x, y) = self.origin;
+        let at = |dx: f64, dy: f64| {
+            let (lat, lon) = crate::map_geometry::world_latlon(x + dx, y + dy, 0.0);
+            GroundCorner::new(lat, lon)
+        };
+        GroundCorners::new(at(0.0, 0.0), at(w, 0.0), at(w, h), at(0.0, h))
+    }
+
+    /// The chart, moved by a delta in world pixels.
+    pub fn moved(&self, dx: f64, dy: f64) -> Self {
+        Self {
+            origin: (self.origin.0 + dx, self.origin.1 + dy),
+            ..self.clone()
+        }
+    }
+
+    /// The chart, sized by `factor` about its own centre.
+    pub fn scaled(&self, factor: f64) -> Self {
+        let factor = factor.clamp(0.05, 20.0);
+        let (w, h) = self.world_size();
+        let centre = (self.origin.0 + w / 2.0, self.origin.1 + h / 2.0);
+        let scale = (self.scale.0 * factor, self.scale.1 * factor);
+        let (nw, nh) = (
+            self.image.0.max(1) as f64 * scale.0,
+            self.image.1.max(1) as f64 * scale.1,
+        );
+        Self {
+            origin: (centre.0 - nw / 2.0, centre.1 - nh / 2.0),
+            scale,
+            image: self.image,
+        }
+    }
+}
+
 /// One saved custom ground, as this machine keeps it.
 ///
 /// The record and the picture live in one directory (`grounds/<slug>/`), so a
@@ -639,6 +773,10 @@ pub enum GroundOp {
 /// One answer the ground panel waits for.
 #[derive(Clone, Debug)]
 pub enum GroundEvent {
+    /// THE DESKTOP'S FILE CHOOSER CLOSED: the path it picked, or `None` when
+    /// the operator cancelled. A cancel is not a failure — it is a decision —
+    /// so it clears the card's line instead of reddening it.
+    Picked { path: Option<String> },
     /// THE PICTURE, small enough for the card to draw.
     ///
     /// Georeferencing a chart is reading four corners OFF it, so the card has
@@ -966,6 +1104,65 @@ mod tests {
         // Not blank: the fixture's sea has colour in it.
         assert!(rgba.chunks_exact(4).any(|px| px[2] > 20), "the picture drew");
         assert!(preview_rgba(Path::new("/nonexistent/x.png"), 320).is_err());
+    }
+
+    /// The lightbox: a chart placed on the map yields corners that place it
+    /// back there, and moving or sizing it moves those corners with it.
+    #[test]
+    fn a_traced_chart_yields_the_corners_that_place_it() {
+        let image = (1000u32, 750u32);
+        let corners = a_rectangle();
+        let trace = GroundTrace::from_corners(&corners, image).expect("a north-up chart");
+        // The placement's corners are the ones it started from.
+        let back = trace.corners();
+        for (a, b) in back.all().iter().zip(corners.all().iter()) {
+            assert!((a.lat - b.lat).abs() < 1e-9, "{a:?} vs {b:?}");
+            assert!((a.lon - b.lon).abs() < 1e-9);
+        }
+        // Dragging it east moves every corner east by the same ground: half a
+        // world pixel at zoom 0 is half of one 512th of the earth's turn.
+        let moved = trace.moved(0.5, 0.0);
+        let east = moved.corners();
+        let want = corners.top_left.lon + 0.5 / 512.0 * 360.0;
+        assert!((east.top_left.lon - want).abs() < 1e-9, "{:?}", east.top_left);
+        // Sizing it up keeps the CENTRE — in world pixels, because a corner
+        // latitude's average is not the Mercator centre — and widens the chart.
+        let bigger = trace.scaled(2.0);
+        let centre = |t: &GroundTrace| {
+            let ((x0, y0), (x1, y1)) = t.world_rect();
+            ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+        };
+        let (before, after) = (centre(&trace), centre(&bigger));
+        assert!((before.0 - after.0).abs() < 1e-9 && (before.1 - after.1).abs() < 1e-9);
+        let (w0, _) = trace.world_size();
+        let (w1, _) = bigger.world_size();
+        assert!((w1 - w0 * 2.0).abs() < 1e-9, "twice as wide");
+    }
+
+    /// A trace started with no corners covers about half the viewport, centred
+    /// on the camera — the honest guess for a chart nobody has placed.
+    #[test]
+    fn an_unplaced_trace_starts_centred_and_visible() {
+        let trace = GroundTrace::centred((1000, 750), (-6.5, 107.0), 9.0, (1600.0, 900.0));
+        let (w, _) = trace.world_size();
+        let frame_px = w * 2f64.powf(9.0);
+        assert!(
+            (frame_px - 800.0).abs() < 1.0,
+            "half the viewport's width: {frame_px}"
+        );
+        // Its centre is the camera's ground.
+        let corners = trace.corners();
+        let mid_lat = (corners.top_left.lat + corners.bottom_right.lat) / 2.0;
+        let mid_lon = (corners.top_left.lon + corners.bottom_right.lon) / 2.0;
+        assert!((mid_lat + 6.5).abs() < 0.01, "{mid_lat}");
+        assert!((mid_lon - 107.0).abs() < 0.01, "{mid_lon}");
+    }
+
+    /// A turned chart has no origin-and-scale placement, and the trace says so
+    /// rather than straightening it silently.
+    #[test]
+    fn a_turned_chart_has_no_trace_to_start_from() {
+        assert!(GroundTrace::from_corners(&a_turned_rectangle(), (1000, 500)).is_none());
     }
 
     #[test]

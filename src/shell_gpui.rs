@@ -1043,6 +1043,20 @@ struct IslandDemo {
     /// The import's path, typed or dropped.
     ground_path: String,
     ground_status: Status,
+    /// THE CHART BEING ALIGNED ON THE MAP, when one is. The lightbox: the
+    /// picture is drawn over the map and the operator drags and sizes it until
+    /// its geography matches the map's, and the corners fall out of the
+    /// placement rather than being typed.
+    ground_trace: Option<crate::ground::GroundTrace>,
+    /// The trace's picture, faded so the map reads through it.
+    trace_image: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// The pointer's last place while dragging the traced chart.
+    trace_drag: Option<(f32, f32)>,
+    /// The card's picture, KEPT AS PIXELS as well as painted: the trace's
+    /// faded copy is made from them, and a `RenderImage` cannot be read back.
+    ground_preview_raw: Option<(String, u32, u32, Vec<u8>)>,
+    /// `TFG_GROUND_TRACE=1` starts one trace for a headless capture, once.
+    trace_seed_done: bool,
     /// The chart's picture for the card, by the slug it belongs to. One at a
     /// time: the card edits one ground.
     ground_preview: Option<(String, std::sync::Arc<gpui::RenderImage>)>,
@@ -4375,6 +4389,9 @@ impl IslandDemo {
         // READ ONCE, here: an environment variable read per frame is a rule
         // that changes under the operator's feet.
         let mut session = session;
+        // The pick the card opens on, computed before `grounds` moves into the
+        // struct: the chart in force, else the first one this machine holds.
+        let grounds_for_pick = grounds.clone();
         match std::env::var("TFG_PHASE").as_deref() {
             Ok("planning") => {
                 session.state = "planning".to_string();
@@ -4591,14 +4608,23 @@ impl IslandDemo {
             msg_cc_manual: Vec::new(),
             grounds,
             ground: ground.clone(),
-            ground_pick: ground.clone(),
+            // THE CARD OPENS ON A CHART when this machine holds one: the one in
+            // force, else the first in the library. A panel that opened on
+            // nothing while the list showed a chart read as a broken pick.
+            ground_pick: ground.clone().or_else(|| {
+                grounds_for_pick.first().cloned()
+            }),
             ground_prev: None,
             ground_deleting: None,
             ground_path: String::new(),
             ground_status: Status::default(),
             ground_fields: {
                 let mut fields = GroundFields::default();
-                fields.seed(ground.as_ref());
+                fields.seed(
+                    ground
+                        .as_ref()
+                        .or_else(|| grounds_for_pick.first()),
+                );
                 fields
             },
             // `TFG_GROUND_PANEL=1` opens the chart card for a headless
@@ -4607,6 +4633,11 @@ impl IslandDemo {
             ground_preview: None,
             ground_preview_asked: None,
             ground_preview_retired: Vec::new(),
+            ground_trace: None,
+            trace_image: None,
+            trace_drag: None,
+            ground_preview_raw: None,
+            trace_seed_done: false,
             comms_open_id: seeded_comms_memo(),
             comms_composing: seeded_comms_compose(),
             comms_pane_reading: false,
@@ -5612,6 +5643,13 @@ impl IslandDemo {
             )
             .child(
                 div()
+                    .id("ground-browse")
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, _, cx| view.pick_ground_image(cx)))
+                    .child(button("BROWSE\u{2026}", true, false, false)),
+            )
+            .child(
+                div()
                     .id("ground-load")
                     .cursor_pointer()
                     .on_click(cx.listener(|view, _, _, cx| view.import_ground(cx)))
@@ -5841,6 +5879,13 @@ impl IslandDemo {
                         .cursor_pointer()
                         .on_click(cx.listener(|view, _, _, cx| view.save_ground(cx)))
                         .child(button("SAVE", false, false, false)),
+                )
+                .child(
+                    div()
+                        .id("ground-trace")
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _, _, cx| view.start_trace(cx)))
+                        .child(button("TRACE ON MAP", false, false, false)),
                 )
                 .child(
                     div()
@@ -6132,7 +6177,7 @@ impl IslandDemo {
     /// Single-flight and once per slug: a decode is not free, and a surface
     /// that asked per frame would decode a chart sixty times a second.
     fn note_ground_preview(&mut self) {
-        if !self.ground_open {
+        if !self.ground_open && self.ground_trace.is_none() {
             return;
         }
         let Some(slug) = self.ground_pick.as_ref().map(|g| g.slug.clone()) else {
@@ -6215,6 +6260,390 @@ impl IslandDemo {
         }
         self.ground_status = Status::pending("reading the image\u{2026}".to_string());
         let _ = self.order_tx.send(ToBinary::ImportGround { path });
+        cx.notify();
+    }
+
+    /// Open the desktop's file chooser for a picture.
+    fn pick_ground_image(&mut self, cx: &mut Context<Self>) {
+        self.ground_status = Status::pending("choosing a file\u{2026}".to_string());
+        let _ = self.order_tx.send(ToBinary::PickGroundImage);
+        cx.notify();
+    }
+
+    /// `TFG_GROUND_TRACE=1` starts one trace for a headless capture.
+    ///
+    /// Once, and only once the map has a size: a capture cannot drag a chart
+    /// onto a coastline, so the seed opens the state the operator would reach.
+    fn note_trace_seed(&mut self, cx: &mut Context<Self>) {
+        if self.trace_seed_done || self.ground_trace.is_some() {
+            return;
+        }
+        if std::env::var("TFG_GROUND_TRACE").as_deref() != Ok("1") {
+            return;
+        }
+        if self.map_dims.0 <= 0.0 {
+            return;
+        }
+        // The chart in use, else the first one this machine holds: a capture
+        // of tracing is a capture of a chart being FITTED to the standard map,
+        // and that chart is in the library rather than in force.
+        let Some(chart) = self
+            .ground
+            .clone()
+            .or_else(|| self.grounds.first().cloned())
+        else {
+            return;
+        };
+        self.trace_seed_done = true;
+        self.ground_pick = Some(chart);
+        self.start_trace(cx);
+    }
+
+    /// START TRACING the chart the card is editing: draw it over the map and
+    /// let the operator fit it.
+    ///
+    /// A calibrated chart starts from its own corners, so tracing is also the
+    /// way to NUDGE a ground rather than only to create one. An uncalibrated
+    /// one starts centred on the camera at about half the viewport.
+    fn start_trace(&mut self, cx: &mut Context<Self>) {
+        let Some(record) = self.ground_pick.clone().or_else(|| self.ground.clone()) else {
+            self.ground_status =
+                Status::bad("choose a chart first \u{2014} tracing needs a picture".to_string());
+            cx.notify();
+            return;
+        };
+        // The card's chart is the trace's chart: one slug, one preview, one
+        // record.
+        self.ground_pick = Some(record.clone());
+        let image = (record.image_width.max(1), record.image_height.max(1));
+        let (vw, vh) = if self.map_dims.0 > 0.0 && self.map_dims.1 > 0.0 {
+            (f64::from(self.map_dims.0), f64::from(self.map_dims.1))
+        } else {
+            (f64::from(self.map_px.0.max(1)), f64::from(self.map_px.1.max(1)))
+        };
+        let trace = record
+            .corners
+            .as_ref()
+            .and_then(|corners| crate::ground::GroundTrace::from_corners(corners, image))
+            .unwrap_or_else(|| {
+                crate::ground::GroundTrace::centred(image, self.map_center, self.map_zoom, (vw, vh))
+            });
+        // A CHART THAT HAS CORNERS IS TRACED WHERE IT SITS: at the zoom that
+        // covers it, centred on it. Starting at the console's own z11 would
+        // show a sixth of the chart, which is not a place to check an
+        // alignment.
+        if let Some(corners) = record.corners.as_ref() {
+            let (mw, mh) = if self.map_dims.0 > 0.0 && self.map_dims.1 > 0.0 {
+                (f64::from(self.map_dims.0), f64::from(self.map_dims.1))
+            } else {
+                (f64::from(self.map_px.0.max(1)), f64::from(self.map_px.1.max(1)))
+            };
+            let zoom = corners.fit_zoom((mw, mh)).clamp(ZOOM_MIN, ZOOM_MAX);
+            self.move_camera(corners.pixel_at((0.5, 0.5)), zoom, cx);
+        }
+        self.ground_trace = Some(trace);
+        self.trace_drag = None;
+        // The card gives the map back: the picture is what the operator has to
+        // read now.
+        self.ground_open = false;
+        self.open_only(WhichPanel::None);
+        self.build_trace_image(cx);
+        self.ground_status = Status::neutral(
+            "drag the chart onto its water, then shift+wheel to size it".to_string(),
+        );
+        cx.notify();
+    }
+
+    /// The traced chart, faded so the map reads through it.
+    ///
+    /// Faded HERE rather than by an element's opacity, because the picture is
+    /// painted by a canvas and a canvas has no opacity of its own; the alpha is
+    /// the honest way to do it, and it keeps the map legible under the chart
+    /// being aligned to it.
+    fn build_trace_image(&mut self, cx: &mut Context<Self>) {
+        let Some(trace) = self.ground_trace.as_ref() else {
+            return;
+        };
+        let Some((slug, width, height, rgba)) = self.ground_preview_raw.clone() else {
+            return;
+        };
+        if self.ground_pick.as_ref().map(|g| g.slug.clone()).as_deref() != Some(slug.as_str()) {
+            return;
+        }
+        let _ = trace;
+        // A PORTION of the alpha: the chart at full strength would hide the map
+        // it is being fitted to, and at none of it there is nothing to fit.
+        let mut faded = rgba;
+        for px in faded.chunks_exact_mut(4) {
+            px[3] = (u16::from(px[3]) * 130 / 255) as u8;
+        }
+        crate::map_gate::swizzle_rgba_to_bgra(&mut faded);
+        let Some(buffer) = image::RgbaImage::from_raw(width, height, faded) else {
+            return;
+        };
+        if let Some(old) = self.trace_image.take() {
+            self.ground_preview_retired.push(old);
+        }
+        self.trace_image =
+            Some(std::sync::Arc::new(gpui::RenderImage::new([image::Frame::new(
+                buffer,
+            )])));
+        cx.notify();
+    }
+
+    /// THE LIGHTBOX: the traced chart, painted over the map at the placement
+    /// the operator is holding.
+    ///
+    /// Painted in a canvas like the map picture and the markers, because that
+    /// is the one seam this toolkit paints reliably at arbitrary rectangles —
+    /// and because the chart must sit UNDER the markers: a hull the operator
+    /// can see is a hull they can check the chart against.
+    fn trace_layer(&self, win_w: f32, win_h: f32) -> Option<AnyElement> {
+        let image = self.trace_image.clone()?;
+        let rect = self.trace_screen_rect(win_w, win_h)?;
+        let ink = crate::view::RADAR_CYAN;
+        Some(
+            canvas(
+                |bounds, _, _| bounds,
+                move |_, _, window, _| {
+                    let _ = window.paint_image(
+                        rect_bounds(rect),
+                        Corners::all(px(0.0)),
+                        image.clone(),
+                        0,
+                        false,
+                    );
+                    // The placement's own edge: the picture is faded, and its
+                    // boundary is what the operator drags and sizes.
+                    let b = rect_bounds(rect);
+                    window.paint_quad(
+                        fill(b, gpui::transparent_black())
+                            .border_widths(px(1.0))
+                            .border_color(rgba(ink)),
+                    );
+                },
+            )
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    /// THE TRACE BAR: what is being fitted, the two gestures, and the two ways
+    /// out.
+    ///
+    /// Its own island rather than a strip across the frame: this toolkit's
+    /// stretched absolute elements paint their background and not their
+    /// children (`map_chrome`'s record), and an island is the shape that
+    /// paints.
+    fn trace_bar(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(trace) = self.ground_trace.clone() else {
+            return div().into_any_element();
+        };
+        let name = self
+            .ground_pick
+            .as_ref()
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "the chart".to_string());
+        let corner = trace.corners();
+        let (east_west, north_south) = corner.extent_m();
+        div()
+            .id("trace-bar")
+            .absolute()
+            .top(px(COMMS_ISLAND_TOP))
+            .left(px(10.0))
+            .w(px(360.0))
+            .bg(rgba(CONSOLE_NIGHT))
+            .border(px(view::PANEL_EDGE))
+            .border_color(rgba(RADAR_CYAN))
+            .rounded(px(view::PANEL_RADIUS))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(view::PANEL_PAD))
+            .on_scroll_wheel(swallow_wheel)
+            .block_mouse_except_scroll()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(kit::mono_caps("TRACING", view::LABEL_PT, kit::MUTED_INK))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(view::FACE_HUMAN)
+                            .text_size(px(view::pt(view::BODY_PT)))
+                            .text_color(rgba(kit::VALUE_INK))
+                            .child(name),
+                    ),
+            )
+            .child(kit::remark(
+                "drag the chart onto its water \u{00b7} shift+wheel to size it",
+                kit::MUTED_INK,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .child(kit::machine(
+                        format!(
+                            "{:.1} x {:.1} km",
+                            east_west / 1000.0,
+                            north_south / 1000.0
+                        ),
+                        view::MACHINE_PT,
+                        kit::MUTED_INK,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("trace-smaller")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(trace) = view.ground_trace.clone() {
+                                    view.ground_trace = Some(trace.scaled(0.9));
+                                    view.trace_drag = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(button("\u{2212}", true, false, false)),
+                    )
+                    .child(
+                        div()
+                            .id("trace-bigger")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(trace) = view.ground_trace.clone() {
+                                    view.ground_trace = Some(trace.scaled(1.1));
+                                    view.trace_drag = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(button("+", true, false, false)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("trace-apply")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| view.apply_trace(cx)))
+                            .child(button("APPLY", false, false, false)),
+                    )
+                    .child(
+                        div()
+                            .id("trace-cancel")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| view.cancel_trace(cx)))
+                            .child(button("CANCEL", true, false, false)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The traced chart's own rectangle on the window, when one is being
+    /// traced. One function, because the paint and the hit test must agree.
+    fn trace_screen_rect(&self, win_w: f32, win_h: f32) -> Option<crate::map_geometry::Rect> {
+        let trace = self.ground_trace.as_ref()?;
+        let (mw, mh) = (f64::from(self.map_dims.0), f64::from(self.map_dims.1));
+        if mw <= 0.0 || mh <= 0.0 {
+            return None;
+        }
+        let ((x0, y0), (x1, y1)) = trace.world_rect();
+        let (lat0, lon0) = crate::map_geometry::world_latlon(x0, y0, 0.0);
+        let (lat1, lon1) = crate::map_geometry::world_latlon(x1, y1, 0.0);
+        let (ax, ay) = map_geometry::project_mercator(
+            lat0,
+            lon0,
+            self.map_center,
+            self.map_zoom,
+            mw,
+            mh,
+        );
+        let (bx, by) = map_geometry::project_mercator(
+            lat1,
+            lon1,
+            self.map_center,
+            self.map_zoom,
+            mw,
+            mh,
+        );
+        let (s, ox, oy) = map_view(mw, mh, f64::from(win_w), f64::from(win_h));
+        if s <= 0.0 {
+            return None;
+        }
+        Some(crate::map_geometry::Rect {
+            x: ox + ax * s,
+            y: oy + ay * s,
+            w: (bx - ax) * s,
+            h: (by - ay) * s,
+        })
+    }
+
+    /// One pointer delta in WINDOW points as a delta in world pixels at zoom 0.
+    ///
+    /// The chain is window → frame (the cover's uniform scale) → world (the
+    /// camera's zoom), which is the same chain the markers are placed by; a
+    /// second copy of it is how a dragged chart drifts from the pointer.
+    fn window_delta_to_world(&self, dx: f64, dy: f64, win_w: f32, win_h: f32) -> (f64, f64) {
+        let (mw, mh) = (f64::from(self.map_dims.0), f64::from(self.map_dims.1));
+        if mw <= 0.0 || mh <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let (s, _, _) = map_view(mw, mh, f64::from(win_w), f64::from(win_h));
+        if s <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let factor = s * 2f64.powf(self.map_zoom);
+        (dx / factor, dy / factor)
+    }
+
+    /// APPLY a trace: its corners become the record's, are written, and the
+    /// chart goes on the map.
+    ///
+    /// **One gesture from picture to ground.** The operator fitted the chart;
+    /// asking them to then type what they just aligned would be asking them to
+    /// do the work twice.
+    fn apply_trace(&mut self, cx: &mut Context<Self>) {
+        let (Some(trace), Some(mut record)) = (self.ground_trace.clone(), self.ground_pick.clone())
+        else {
+            return;
+        };
+        let corners = trace.corners();
+        if let crate::ground::GroundCheck::Refused(why) = corners.check() {
+            self.ground_status = Status::bad(why);
+            cx.notify();
+            return;
+        }
+        record.corners = Some(corners);
+        self.ground_fields.seed(Some(&record));
+        self.remember_ground(&record);
+        self.ground_trace = None;
+        self.trace_image = None;
+        self.trace_drag = None;
+        let _ = self
+            .order_tx
+            .send(ToBinary::SaveGround { record: record.clone() });
+        self.use_ground(record, cx);
+        cx.notify();
+    }
+
+    /// Put the trace away and leave the record as it was.
+    fn cancel_trace(&mut self, cx: &mut Context<Self>) {
+        self.ground_trace = None;
+        self.trace_image = None;
+        self.trace_drag = None;
+        self.ground_status = Status::neutral("the chart was not placed".to_string());
         cx.notify();
     }
 
@@ -6368,6 +6797,18 @@ impl IslandDemo {
                     self.ground_status = Status::good("removed".to_string());
                 }
             },
+            crate::ground::GroundEvent::Picked { path } => match path {
+                Some(path) => {
+                    // The chosen file goes through the SAME import as a typed
+                    // one: the dialog is a way of naming a path, not a second
+                    // import.
+                    self.ground_path = path;
+                    self.import_ground(cx);
+                }
+                None => {
+                    self.ground_status = Status::neutral("no file chosen".to_string());
+                }
+            },
             crate::ground::GroundEvent::Picture {
                 slug,
                 width,
@@ -6378,6 +6819,14 @@ impl IslandDemo {
                 // card's if it is the chart being edited.
                 if self.ground_pick.as_ref().map(|g| g.slug.clone()).as_deref() != Some(&slug) {
                     return;
+                }
+                // THE PIXELS ARE KEPT: a RenderImage cannot be read back, and
+                // the trace needs the same picture faded. The copy is taken
+                // BEFORE the swizzle, because the card's is BGRA and the trace's
+                // is built from RGBA.
+                self.ground_preview_raw = Some((slug.clone(), width, height, rgba.clone()));
+                if self.ground_trace.is_some() {
+                    self.build_trace_image(cx);
                 }
                 crate::map_gate::swizzle_rgba_to_bgra(&mut rgba);
                 let Some(buffer) = image::RgbaImage::from_raw(width, height, rgba) else {
@@ -40128,6 +40577,32 @@ impl IslandDemo {
                     }))
                     .on_mouse_down(MouseButton::Left, cx.listener(|view, ev: &MouseDownEvent, window, cx| {
                         let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                        // A TRACE TAKES THE PRESS. While a chart is being
+                        // fitted, a press on it moves the CHART — that is the
+                        // gesture the mode exists for — and everything else the
+                        // map does with a left press stands aside.
+                        if view.ground_trace.is_some() {
+                            let vp = viewport(window);
+                            let inside = view
+                                .trace_screen_rect(vp.2, vp.3)
+                                .is_some_and(|r| {
+                                    f64::from(at.0) >= r.x
+                                        && f64::from(at.0) <= r.right()
+                                        && f64::from(at.1) >= r.y
+                                        && f64::from(at.1) <= r.bottom()
+                                });
+                            if inside {
+                                view.trace_drag = Some(at);
+                                view.press_at = None;
+                                view.pick_made = None;
+                                view.press_unit = None;
+                                view.unit_drag = None;
+                                view.course_turn = None;
+                                view.place_down = None;
+                                cx.notify();
+                                return;
+                            }
+                        }
                         // Armed, the press anchors instead of panning: only a
                         // press that stays put places, and a press that moves
                         // past 6px becomes a pan like any other.
@@ -40170,6 +40645,27 @@ impl IslandDemo {
                     }))
                     .on_mouse_move(cx.listener(|view, ev: &MouseMoveEvent, window, cx| {
                         let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+                        // THE TRACED CHART, under the operator's hand: the
+                        // pointer's delta through the same chain the markers
+                        // are placed by, so the chart stays on the ground the
+                        // gesture names.
+                        if ev.pressed_button == Some(MouseButton::Left) {
+                            if let (Some((lx, ly)), Some(trace)) =
+                                (view.trace_drag, view.ground_trace.clone())
+                            {
+                                let vp = viewport(window);
+                                let (dx, dy) = view.window_delta_to_world(
+                                    f64::from(x - lx),
+                                    f64::from(y - ly),
+                                    vp.2,
+                                    vp.3,
+                                );
+                                view.ground_trace = Some(trace.moved(dx, dy));
+                                view.trace_drag = Some((x, y));
+                                cx.notify();
+                                return;
+                            }
+                        }
                         // A move with no button down is not a drag. The
                         // press that started on the map may have ended on a
                         // panel — the map never hears that release — and
@@ -40322,9 +40818,28 @@ impl IslandDemo {
                         note_input_at("wheel-map", ev);
                         let dy = f32::from(ev.delta.pixel_delta(window.line_height()).y);
                         let at = (f32::from(ev.position.x), f32::from(ev.position.y));
+                        // SHIFT SIZES THE TRACED CHART; the bare wheel still
+                        // zooms the map under it, because fitting a chart is
+                        // mostly done by zooming the map to a coastline and
+                        // then sizing the chart to match.
+                        if ev.modifiers.shift {
+                            if let Some(trace) = view.ground_trace.clone() {
+                                let factor = 2f64.powf(f64::from(dy) * 0.02);
+                                view.ground_trace = Some(trace.scaled(factor));
+                                view.trace_drag = None;
+                                cx.notify();
+                                return;
+                            }
+                        }
                         view.zoom_by_wheel(f64::from(dy), at, window, cx);
                     }))
                     .on_mouse_up(MouseButton::Left, cx.listener(|view, ev: &MouseUpEvent, window, cx| {
+                        // A TRACE'S DRAG ENDS HERE, and nothing else was armed
+                        // by that press.
+                        if view.trace_drag.take().is_some() {
+                            cx.notify();
+                            return;
+                        }
                         // THE PRESS IS OVER, and whatever it was doing ends
                         // here. A drag that TRAVELLED commits; a press that
                         // stayed put was a click, and a click on a hull
@@ -40596,6 +41111,12 @@ impl IslandDemo {
             // is. Two markers additionally carry a SOURCE-OVER sprite — not
             // because it is adopted, but so a capture can be checked against
             // the modelled difference.
+            // THE LIGHTBOX, under the markers and over the map picture.
+            .child(if let Some(layer) = self.trace_layer(vp.2, vp.3) {
+                layer
+            } else {
+                div().into_any_element()
+            })
             .child(if std::env::var("PROBE").as_deref() == Ok("1") {
                 // The one-frame A/B, instead of the marker layer: no
                 // cross-run alignment, no second compositor pass.
@@ -40613,6 +41134,7 @@ impl IslandDemo {
             })
             .child(self.embark_card(vp.2, vp.3, cx))
             .child(self.group_popup(vp.2, vp.3, cx))
+            .child(self.trace_bar(cx))
             // NO GRID. Planning is the composer (see `apply_hold`), so the
             // console's map is never asked to draw six cards of a plan being
             // authored somewhere else.
@@ -43997,6 +44519,12 @@ pub enum ToBinary {
     /// the binary wrote, so the panel edits what is on disk rather than what a
     /// second copy in the UI believes.
     ImportGround { path: String },
+    /// ASK THE DESKTOP FOR A PICTURE. `rfd` speaks to the XDG desktop portal,
+    /// so the chooser is the operator's own; the path it answers with rides
+    /// the ground feed, and the card then imports it exactly as a typed path
+    /// would be. A machine with no portal answers a sentence, and the typed
+    /// field is still there.
+    PickGroundImage,
     /// THE CHART'S PICTURE, for the card to draw: a georeference is read off
     /// the picture, so the form shows it. Answered on the ground feed with a
     /// scaled RGBA copy, named by slug so a stale answer is dropped.
@@ -48021,6 +48549,7 @@ pub fn run(
                     let _ = cx.update(|app| {
                         drag_drain.update(app, |root: &mut IslandDemo, cx| {
                             root.note_ground_preview();
+                            root.note_trace_seed(cx);
                             root.settle_ground_home(cx);
                             root.flush_map(cx);
                             // The control plane hears about the exercise from

@@ -60,6 +60,39 @@ the operator would be typing coordinates about something the card covers — the
 map behind the modal is dimmed, and an uncalibrated chart is not on the map at
 all. The two columns fold to one when the window is too narrow for both.
 
+### The desk's own file chooser
+
+Import asks the DESKTOP for the file: `rfd` speaks to the XDG desktop portal
+(`xdg-portal`, pure Rust through `ashpd` — no GTK linkage), so the chooser is
+the one the operator already knows. It runs on its own thread because a portal
+dialog blocks until answered, and the order loop has other commands to carry
+while it is open. A machine with no portal answers a sentence and the typed
+path stays: the dialog is a way of NAMING a path, never a second import.
+
+### Tracing: the chart is laid on the map
+
+Typed corners are one way to georeference a chart; **fitting it to the map** is
+the other, and the honest one when the chart has a graticule and the map has
+coastlines. `TRACE ON MAP` draws the picture over the map at 51 % alpha with
+its own cyan edge, and the operator drags it onto its water; `shift+wheel` (or
+the bar's `−`/`+`) sizes it; `APPLY` writes the four corners the placement
+implies and puts the chart on the map.
+
+The placement is a **point and two scales in world pixels at zoom 0**, not in
+screen pixels — so the chart stays glued to the ground while the operator zooms
+and pans the map under it, which is how one aligns a coastline at one zoom and
+checks it at another. Two scales and not one, because the renderer already
+stretches a picture onto its quad: a chart with a distorted aspect is a real
+chart, and a single scale could not reproduce its corners. The overlay is
+painted by a canvas (the seam that paints at arbitrary rectangles here) BELOW
+the markers, so the hulls being checked against the chart stay visible.
+
+A chart that is already calibrated traces from its own corners, so the mode is
+also how a placed chart is nudged; a turned chart has no point-and-scale
+placement at all, and the card asks for corners rather than silently
+straightening it. Rotation is not offered — a north-up scan is the case this
+serves, and a turned one can be straightened in any editor.
+
 ### Four corners, in image order, typed
 
 `top-left`, `top-right`, `bottom-right`, `bottom-left` — the same order the
@@ -142,11 +175,16 @@ and pictures, not cartography). Recorded as a follow-up.
   cover zoom with the band reading `JAKARTA BAY`, and the GROUND card with the
   record's corners, its extent (221.2 km × 147.9 km), its resolution
   (216.0 / 192.6 m/px), `EXACT`, and the chart's own picture beside them.
+- **Captured**: the GROUND card with the chart preselected, its picture, the
+  four corners, `EXACT` and the `SAVE / TRACE ON MAP / USE THIS GROUND` row;
+  and the LIGHTBOX, tracing that chart over the standard map at its cover zoom
+  with the map's own labels reading through the faded picture.
 - **Not captured, and not driven:** the import path through the card's own
-  controls (type a path, LOAD, read the row appear) — the picture, the record,
-  the preview and the swap are each proven, but nobody has clicked the sequence
-  in one session yet; and a swap driven through USE (the seed opens on the
-  chart, so the swap's pixels come from the spike). Both are owed a drive.
+  controls (BROWSE or type a path, LOAD, read the row appear) — the picture,
+  the record, the preview, the swap and the trace's arithmetic are each
+  proven, but nobody has clicked that sequence in one session yet; a swap
+  driven through USE; and a trace dragged and sized by hand (the seed opens
+  the state, it does not perform the gesture). All three are owed a drive.
 
 Two tests in this tree fail and are untouched by this change:
 `map_render::tests::quad_bow_follows_the_compass` (a float tolerance) and

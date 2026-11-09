@@ -181,10 +181,29 @@ fn main() {
     // WHERE EACH CHART'S PICTURE LIVES, by slug — the store's own folders, and
     // the seeded one where `TFG_GROUND` found it. The card asks for a picture
     // by slug, and a chart it cannot find is a sentence rather than a blank.
+    let mut grounds = grounds;
     let mut ground_dirs: std::collections::HashMap<String, std::path::PathBuf> = grounds
         .iter()
         .map(|g| (g.slug.clone(), grounds_dir.join(&g.slug)))
         .collect();
+    // `TFG_GROUND_DIR=<folder>` puts a chart ON THIS MACHINE without putting it
+    // ON THE MAP: the capture seed for tracing, where the chart is fitted over
+    // the standard one. A chart the operator imported is in the store and not
+    // in use; this is the same state, for a folder outside the store.
+    if let Some(dir) = std::env::var("TFG_GROUND_DIR").ok().map(std::path::PathBuf::from) {
+        match tfg::ground::GroundRecord::load_dir(&dir) {
+            Some(record) => {
+                ground_dirs.insert(record.slug.clone(), dir);
+                grounds.retain(|g| g.slug != record.slug);
+                grounds.push(record);
+                grounds.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            }
+            None => eprintln!(
+                "TFG_GROUND_DIR={}: no ground.json there",
+                dir.display()
+            ),
+        }
+    }
     if let (Some(record), Some(dir)) = (&active_ground, &active_ground_dir) {
         ground_dirs.insert(record.slug.clone(), dir.clone());
     }
@@ -2345,6 +2364,23 @@ fn main() {
                         if ground_event2.send(event).is_err() {
                             return;
                         }
+                    }
+                    tfg::shell_gpui::ToBinary::PickGroundImage => {
+                        // THE DESKTOP'S CHOOSER, on its own thread: a portal
+                        // dialog blocks until the operator answers, and the
+                        // order loop has other commands to carry while it is
+                        // open. The path it answers with rides the ground feed;
+                        // the import is the shell's next message, so a typed
+                        // path and a chosen one are the same code.
+                        let picked = ground_event2.clone();
+                        std::thread::spawn(move || {
+                            let path = rfd::FileDialog::new()
+                                .set_title("A chart for this console")
+                                .add_filter("Images", &["png", "jpg", "jpeg", "webp"])
+                                .pick_file()
+                                .map(|p| p.display().to_string());
+                            let _ = picked.send(tfg::ground::GroundEvent::Picked { path });
+                        });
                     }
                     tfg::shell_gpui::ToBinary::ReadGroundPicture { slug } => {
                         // THE CARD'S PICTURE: a georeference is read off the
