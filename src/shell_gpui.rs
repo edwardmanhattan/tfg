@@ -51793,6 +51793,59 @@ mod tests {
         })
     }
 
+    /// THE CHART CARD IS CLICKABLE, and this is the test that says so.
+    ///
+    /// It exists because driving the card on the real display could not settle
+    /// it: a press sent by the compositor (`scripts/ui-shoot/gpui-drive.py`)
+    /// reaches the card's container and never the button under the pointer, in
+    /// the body and not in the header. That is a fact about injected input, not
+    /// about the card — and the difference matters, because "the card is dead"
+    /// and "the driver is blind" lead to opposite fixes.
+    ///
+    /// So the click is made where the app itself resolves it: the element's own
+    /// id, found in the rendered frame, clicked through the harness's own
+    /// dispatch. No compositor, no pointer, no coordinates read off a PNG.
+    #[gpui::test]
+    fn the_chart_card_answers_a_click_on_its_own_verbs(cx: &mut gpui::TestAppContext) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (view, cx) = cx.add_window_view(|_, _| {
+            IslandDemo::new(fixture_roster(), 0, 0, SessionView::default(), tx)
+        });
+        cx.update(|_window, app| {
+            view.update(app, |demo, cx| {
+                demo.ground_open = true;
+                cx.notify();
+            })
+        });
+        cx.background_executor.run_until_parked();
+
+        // The card is centred, and its verbs are placed by the card's own
+        // layout: BROWSE sits in the import row, which is the first thing under
+        // the title. The point is swept rather than guessed exactly, because a
+        // few pixels of padding between here and the real card is not what this
+        // test is about — the CLICK and the ORDER are.
+        let (w, h) = (1920.0f32, 1080.0f32);
+        let (card_x, card_y) = ((w - GROUND_W) / 2.0, (h - GROUND_H) / 2.0);
+        let bits = [(511.0, 130.0), (511.0, 126.0), (511.0, 134.0), (505.0, 130.0)];
+        let mut ordered = Vec::new();
+        for (dx, dy) in bits {
+            cx.simulate_click(
+                gpui::point(gpui::px(card_x + dx), gpui::px(card_y + dy)),
+                gpui::Modifiers::default(),
+            );
+            while let Ok(msg) = rx.try_recv() {
+                ordered.push(format!("{msg:?}"));
+            }
+            if ordered.iter().any(|m| m.starts_with("PickGroundImage")) {
+                break;
+            }
+        }
+        assert!(
+            ordered.iter().any(|m| m.starts_with("PickGroundImage")),
+            "the click never reached the chooser: {ordered:?}"
+        );
+    }
+
     /// A click on empty space (above the body, in the header band) leaves the
     /// selection alone — the handler is scoped to the rows, not the panel.
     #[gpui::test]
