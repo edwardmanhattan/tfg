@@ -16,12 +16,12 @@ StandardOutput=journal
 StandardError=journal
 WorkingDirectory=/home/tfg
 Environment=HOME=/home/tfg
-Environment=XDG_RUNTIME_DIR=/run/user/1001
+Environment=XDG_RUNTIME_DIR=/run/user/%U
 EnvironmentFile=/etc/tfg/console.env
 
 ExecStartPre=/nix/var/nix/profiles/tfg/bin/tfg --check-runtime
 ExecStartPre=/nix/var/nix/profiles/tfg/bin/tfg --probe-gpu
-ExecStart=/nix/var/nix/profiles/tfg/bin/cage -- /nix/var/nix/profiles/tfg/bin/tfg
+ExecStart=/nix/var/nix/profiles/tfg/bin/cage -- /bin/sh -c 'exec /nix/var/nix/profiles/tfg/bin/tfg >/home/tfg/.local/state/tfg/console.log 2>&1'
 
 Restart=always
 RestartSec=15

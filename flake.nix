@@ -13,6 +13,8 @@
         cage = pkgs.cage;
         mesa = pkgs.mesa;
         vulkan-loader = pkgs.vulkan-loader;
+        wayland = pkgs.wayland;
+        grim = pkgs.grim;
         default = self.packages.${system}.tfg;
       };
     };

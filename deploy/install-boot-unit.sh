@@ -13,8 +13,10 @@ for group in video render input; do
     usermod -aG "$group" tfg
   fi
 done
+uid=$(id -u tfg)
 
 install -d -o tfg -g tfg -m 0755 /home/tfg/.local/share/tfg
+install -d -o tfg -g tfg -m 0755 /home/tfg/.local/state/tfg
 
 install -d -m 0755 /etc/tfg
 if [[ ! -e /etc/tfg/console.env ]]; then
@@ -57,6 +59,15 @@ runuser -u tfg -- env HOME=/home/tfg \
 systemctl daemon-reload
 systemctl enable tfg-console.service
 systemctl restart tfg-console.service || true
+
+sleep 3
+for sock in wayland-0 wayland-1; do
+  if [ -S "/run/user/$uid/$sock" ]; then
+    runuser -u tfg -- env XDG_RUNTIME_DIR=/run/user/$uid WAYLAND_DISPLAY="$sock" \
+      /nix/var/nix/profiles/tfg/bin/grim /tmp/tfg-shot.png && break
+  fi
+done
+ls -l /tmp/tfg-shot.png 2>&1 || true
 
 systemctl status tfg-console.service --no-pager || true
 journalctl -u tfg-console.service --no-pager -n 40 || true

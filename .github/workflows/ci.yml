@@ -711,11 +711,30 @@ jobs:
           Maintainer: Crossnet
           Standards-Version: 4.6.2
           EOF
-          depends="$(cd "$shlib_root" && dpkg-shlibdeps --ignore-missing-info -O "$GITHUB_WORKSPACE/target/release/tfg" "$GITHUB_WORKSPACE/target/release/tfg-server" "$GITHUB_WORKSPACE/target/release/tfgctl" | sed -n 's/^shlibs:Depends=//p')"
-          depends="${depends:+$depends,}ca-certificates,libgl1,libsharpyuv0,libvulkan1,libwayland-client0,libx11-6,libxkbcommon0"
+          # Stage the binaries before measuring them: dpkg-shlibdeps analyzes
+          # the file it is given and warns (correctly) when that file is not the
+          # one shipping in the package. Measuring the copy also means the
+          # library list belongs to exactly what the .deb carries.
           cp target/release/tfg "$deb_dir/usr/bin/tfg"
           cp target/release/tfg-server "$deb_dir/usr/bin/tfg-server"
           cp target/release/tfgctl "$deb_dir/usr/bin/tfgctl"
+          depends="$(cd "$deb_dir" && dpkg-shlibdeps --ignore-missing-info -O usr/bin/tfg usr/bin/tfg-server usr/bin/tfgctl | sed -n 's/^shlibs:Depends=//p')"
+          # dpkg-shlibdeps reads ELF NEEDED entries, so it can only name what
+          # the binaries link against. These are the ones they dlopen at
+          # runtime -- the Vulkan loader, the Wayland client, X11, GL, the CA
+          # bundle the live transport trusts -- and nothing in an ELF header
+          # mentions them. Appended only when dpkg did not already name them:
+          # libxkbcommon0 is both linked and dlopened, and a duplicate entry in
+          # Depends is a lintian tag, not a dependency.
+          declare -A already_named=()
+          while IFS= read -r entry; do
+            already_named["${entry%% *}"]=1
+          done < <(printf '%s\n' "$depends" | tr ',' '\n' | sed 's/^ *//')
+          for extra in ca-certificates libgl1 libsharpyuv0 libvulkan1 libwayland-client0 libx11-6 libxkbcommon0; do
+            if [[ -z "${already_named[$extra]:-}" ]]; then
+              depends="${depends:+$depends, }$extra"
+            fi
+          done
           cp dist/THIRD-PARTY-NOTICES.html "$deb_dir/usr/share/doc/tfg/"
           cp licenses/maplibre-native-LICENSE.md "$deb_dir/usr/share/doc/tfg/MAPLIBRE-NATIVE-LICENSE.md"
           cp docs/runtime-paths.md "$deb_dir/usr/share/doc/tfg/README.md"
@@ -730,8 +749,8 @@ jobs:
           Installed-Size: $installed_size
           Description: ARCONS tactical command center
            GPUI desktop application for live and simulation workflows, with
-           `tfg-server` (a headless control host) and `tfgctl` (the control
-           CLI that pairs devices and drives the shared camera).
+           tfg-server (a headless control host) and tfgctl (the control CLI
+           that pairs devices and drives the shared camera).
           Depends: $depends
           EOF
           dpkg-deb --build --root-owner-group "$deb_dir" "dist/tfg_${package_version}_amd64.deb"
