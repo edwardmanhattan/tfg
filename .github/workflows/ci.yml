@@ -718,7 +718,17 @@ jobs:
           cp target/release/tfg "$deb_dir/usr/bin/tfg"
           cp target/release/tfg-server "$deb_dir/usr/bin/tfg-server"
           cp target/release/tfgctl "$deb_dir/usr/bin/tfgctl"
-          depends="$(cd "$deb_dir" && dpkg-shlibdeps --ignore-missing-info -O usr/bin/tfg usr/bin/tfg-server usr/bin/tfgctl | sed -n 's/^shlibs:Depends=//p')"
+          # Two paths have to be right at once: dpkg-shlibdeps reads
+          # ./debian/control from the working directory, and it only recognises
+          # a binary as packaged when a parent of the file holds DEBIAN/ -- the
+          # tree we just staged. So run from the control directory and name the
+          # staged copies absolutely; naming target/release instead is what
+          # produced three "not in the package's directory" warnings.
+          pkg_root="$(cd "$deb_dir" && pwd)"
+          depends="$(cd "$shlib_root" && dpkg-shlibdeps --ignore-missing-info -O \
+            "$pkg_root/usr/bin/tfg" \
+            "$pkg_root/usr/bin/tfg-server" \
+            "$pkg_root/usr/bin/tfgctl" | sed -n 's/^shlibs:Depends=//p')"
           # dpkg-shlibdeps reads ELF NEEDED entries, so it can only name what
           # the binaries link against. These are the ones they dlopen at
           # runtime -- the Vulkan loader, the Wayland client, X11, GL, the CA
