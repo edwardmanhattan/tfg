@@ -1314,12 +1314,18 @@ mod tests {
         sim.poll_round(0.0).unwrap();
         let wp = sim.views()[0].waypoint.unwrap();
         assert!((wp.longitude - 106.96).abs() < 1e-9, "satgas overwrites");
-        assert!(
-            evt_rx.try_iter().any(|e| matches!(
-                e,
-                SimEvent::CommandOverridden { prev_rank: 0, by_rank: 1, .. }
-            )),
-            "override is loud"
+        let override_event = evt_rx.try_iter().find_map(|event| match event {
+            SimEvent::CommandOverridden {
+                ship_id,
+                prev_rank,
+                by_rank,
+            } if ship_id == "t" => Some((prev_rank, by_rank)),
+            _ => None,
+        });
+        assert_eq!(
+            override_event,
+            Some((Authority::UNIT.rank(), Authority::SATGAS.rank())),
+            "override is loud, and names the actual authority ranks"
         );
         // Lower authority is refused loudly; the order stands.
         cmd.send(move_cmd(Authority::UNIT, -5.92, 106.95, u64::MAX)).unwrap();

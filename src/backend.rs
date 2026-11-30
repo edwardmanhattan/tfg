@@ -58,6 +58,7 @@ pub(crate) use feed::{
     parse_message_event, parse_order_event, parse_positions_event_for_game,
 };
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::geo::track::Fix;
@@ -241,6 +242,18 @@ pub(crate) fn unwrap_envelope(
     Ok(body["data"].clone())
 }
 
+/// Decode one envelope payload into its typed wire shape.
+///
+/// This is the typed half of [`unwrap_envelope`]: a missing `data` becomes
+/// `Null` and fails the decode, and a required field the server stopped
+/// sending is a visible [`BackendError::Decode`] rather than a zero or an
+/// empty string. Endpoints move onto this seam one at a time.
+pub(crate) fn decode<T: DeserializeOwned>(
+    data: serde_json::Value,
+) -> Result<T, BackendError> {
+    serde_json::from_value(data).map_err(BackendError::Decode)
+}
+
 /// Envelope with its cursor page block (timeline): data plus the
 /// metadata the load-more control binds to. Absent metadata reads as
 /// a single final page, never an error.
@@ -295,7 +308,7 @@ mod tests {
                 }
             ]
         });
-        let m = MinosMaster::parse_image_manifest(&data);
+        let m = MinosMaster::parse_image_manifest(data).expect("the manifest decodes");
         assert_eq!(m.version, "\"asset-v1\"", "ETag is the content identity");
         assert_eq!(m.entry_count, 2);
         assert_eq!(m.units_without_image, 7);
@@ -315,6 +328,49 @@ mod tests {
         assert_eq!(bare.beam_m, None);
         // A hull with no image is absent from entries, not a null row.
         assert!(m.entries.iter().all(|e| e.unit_id != 0));
+
+        // Identity and file facts are required: a dropped entry would
+        // silently remove a hull's picture from the manifest.
+        assert!(
+            MinosMaster::parse_image_manifest(serde_json::json!({
+                "etag": "v1",
+                "entry_count": 1,
+                "units_without_image_count": 0,
+                "entries": [{
+                    "asset_kind": "unit_image",
+                    "name": "No Id",
+                    "file_name": "images/x.png",
+                    "content_type": "image/png",
+                    "size_bytes": 1
+                }]
+            }))
+            .is_err(),
+            "an entry without its hull id cannot be placed"
+        );
+        assert!(
+            MinosMaster::parse_image_manifest(serde_json::json!({
+                "etag": "v1",
+                "entry_count": 1,
+                "units_without_image_count": 0,
+                "entries": [{
+                    "asset_kind": "unit_image",
+                    "id_unit": 1,
+                    "file_name": "images/x.png",
+                    "content_type": "image/png"
+                }]
+            }))
+            .is_err(),
+            "an entry without its size is not a manifest row"
+        );
+        assert!(
+            MinosMaster::parse_image_manifest(serde_json::json!({
+                "entry_count": 0,
+                "units_without_image_count": 0,
+                "entries": []
+            }))
+            .is_err(),
+            "an answer without the ETag has no content identity"
+        );
     }
 
     /// The spec parser is the boundary where an unpublished
@@ -336,7 +392,7 @@ mod tests {
                 "turn_rate_max_deg_s": 2.5
             }
         });
-        let s = MinosMaster::parse_hull_spec(&full, 13).expect("full spec");
+        let s = MinosMaster::parse_hull_spec(full, 13).expect("full spec");
         assert_eq!(s.loa_m, Some(120.5));
         assert_eq!(s.beam_m, Some(16.2));
         assert_eq!(s.draft_m, Some(4.1));
@@ -351,7 +407,7 @@ mod tests {
             "unit_class": { "id": 5, "name": "Sigma" },
             "current_specification": { "version": 1, "speed_max_surface_kn": 12.0 }
         });
-        let s = MinosMaster::parse_hull_spec(&bare, 13).expect("bare spec");
+        let s = MinosMaster::parse_hull_spec(bare, 13).expect("bare spec");
         assert_eq!(s.loa_m, None, "an absent loa_m is unknown, not zero");
         assert_eq!(s.beam_m, None);
         assert_eq!(s.draft_m, None);
@@ -361,7 +417,31 @@ mod tests {
 
         // No published spec at all is the NoSpec refusal, as before.
         let none = serde_json::json!({ "unit_class": { "id": 5, "name": "Sigma" } });
-        assert!(MinosMaster::parse_hull_spec(&none, 13).is_err());
+        assert!(MinosMaster::parse_hull_spec(none, 13).is_err());
+
+        // A published spec must name its version and its class: a
+        // zero-filled stand-in would draw a ship nobody published.
+        assert!(
+            MinosMaster::parse_hull_spec(
+                serde_json::json!({
+                    "unit_class": { "id": 5 },
+                    "current_specification": { "speed_max_surface_kn": 12.0 }
+                }),
+                13
+            )
+            .is_err(),
+            "a spec without a version is not a published spec"
+        );
+        assert!(
+            MinosMaster::parse_hull_spec(
+                serde_json::json!({
+                    "current_specification": { "version": 1, "speed_max_surface_kn": 12.0 }
+                }),
+                13
+            )
+            .is_err(),
+            "a published spec without its class cannot be matched"
+        );
     }
 
     #[test]

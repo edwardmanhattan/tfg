@@ -136,3 +136,5 @@ opening it re-reads the inbox once and the sheet stops claiming a header it does
 - `cargo test --lib` in this tree also fails `map_render::tests::quad_bow_follows_the_compass`
   and `sim::tests::order_move_applies_then_higher_overrides_loudly`. Neither file is touched
   by this ADR's change; both assert on float tolerance and on sim authority ordering.
+
+**2026-11-25:** both failures are fixed. See ADR-0029's closing note.

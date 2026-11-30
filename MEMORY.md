@@ -1,6 +1,10 @@
-# MEMORY
+# MEMORY (historical)
 
-Session handoff. Read this first, then `/tmp/opencode/arena-nato/SYNTHESIS.md`.
+This is the handoff from the APP-6C symbology work. It is kept for its
+measurements and findings, not as current repository state. The tree is no
+longer dirty as described below, and `proto/p5-epaint` no longer exists. For
+current architecture read `CONTEXT.md`, `docs/adr/`, and
+`docs/agents/verification.md`; use `git log` for current work.
 
 ## The task
 

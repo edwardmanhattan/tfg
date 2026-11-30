@@ -22,16 +22,20 @@ pub const MAP_H: f64 = 600.0;
 pub const MAP_CENTER: (f64, f64) = (-6.108, 106.910);
 pub const MAP_ZOOM: f64 = 11.0;
 pub const MAP_STYLE: &str = "https://tiles.openfreemap.org/styles/liberty";
-/// Pumps for a jump (a recentre); an ordinary gesture spends fewer.
+/// Pumps for a jump (a recentre); an ordinary gesture spends none.
 pub const JUMP_PUMP: u32 = 6;
-/// Pumps for a pan or zoom step mid-gesture: one render plus one 50ms
-/// grace for tiles. Network tiles take longer than any sleep budget when
-/// the ground is new, and the cache answers warm ground inside the
-/// render — so further sleeps buy almost nothing on fresh ground while
-/// each one costs the drag ~60ms of staleness. Jumps and warm-ups keep
-/// the full budget: a recentre should land complete, and startup is not
-/// latency-sensitive the way a held drag is.
-pub const GESTURE_PUMP: u32 = 1;
+/// Pumps for a pan or zoom step mid-gesture: **none, only the render**.
+///
+/// The pump this replaces rendered once, slept 50ms "for the tiles", and
+/// rendered again. That grace was paid on every picture the operator saw,
+/// and the measured frame at 960x1048 was 86ms of which 50 was the sleep —
+/// more than half of the round trip that made the picture lag the camera.
+/// A held gesture renders continuously anyway, so the tiles arrive on the
+/// following renders; the tail of the gesture (the shell's warm-up) spends
+/// two more pictures after the camera stops, which is where the settle
+/// belongs. Jumps keep the full budget: a recentre is not latency-critical
+/// and should land complete.
+pub const GESTURE_PUMP: u32 = 0;
 
 /// How much one pixel of wheel moves the camera, in zoom levels.
 ///
@@ -40,14 +44,13 @@ pub const GESTURE_PUMP: u32 = 1;
 /// zoom is proportional to the wheel rather than a step per notch.
 pub const WHEEL_ZOOM_STEP: f64 = 0.005;
 
-/// How often the map thread is asked for a picture.
+/// How long a picture may be in flight before the shell asks again.
 ///
-/// A quarter of a second: long enough that a gesture spends its time
-/// moving the camera rather than queueing frames nobody sees, short enough
-/// that the tiles have caught up by the time the operator stops. The
-/// picture in between is the last one, PLACED by the camera that moved —
-/// which is what makes the map track the pointer.
-pub const MAP_FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+/// The map thread answers every request it is given, so this is a safety
+/// valve and not a pace: a scene rebuild on a window resize can take
+/// seconds, and a request that cannot be answered must not leave the shell
+/// believing one is still coming.
+pub const MAP_REQ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a window has to stop moving before the map is asked for at its
 /// new size.

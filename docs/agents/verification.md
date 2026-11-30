@@ -216,11 +216,10 @@ covers the shell.
 ## The loop, in one paragraph
 
 Write the test. Run it. Make it fail for the right reason. Fix the code.
-Run it again. `cargo test --lib` — six seconds, and the two known
-failures in `map_render` and `sim` are known. (The `book` and `roster`
-ones were fixed with the local-first planning slice: the book test
-contradicted `BookDraft::prune`'s own rule, and the roster's write
-order was the bug the test was always asserting against.) Only then
+Run it again. `cargo test --lib` must be green; CI now runs the lib and
+binary suites on every pull request. The old `map_render` compass failure
+was an f32 tolerance around the 0/360 wrap, and the `sim` failure asserted
+literal ranks instead of `Authority`'s values. Both are fixed. Only then
 shoot the states the change touches, read the taint line, and look at the
 crop. Report the change with the capture's name and the test's name
 attached, so the next person does not have to take the word for it.

@@ -6,6 +6,12 @@
 # would otherwise try to clone all 39 submodules again, and two builds
 # would race for the checkout lock.
 #
+# The checkout now lives at a neutral, stable path shared by every
+# project and checkout:
+#   /home/edward/Work/vendor/maplibre-native
+# Keep the path stable. cmake passes absolute -I paths into every C++
+# compile, so moving it invalidates the sccache entries for that tree.
+#
 # This value is the MAIN checkout's own path, so the main checkout's
 # build is unchanged by it; a worktree now uses the same tree, and the
 # same C++ build, as everything else.
@@ -13,7 +19,7 @@
 # Not `force = true`: an explicit MLN_LOCAL_REPOSITORY in the
 # environment still wins.
 [env]
-MLN_LOCAL_REPOSITORY = "/home/edward/Work/Crossnet/tfg/vendor/maplibre_native/target/maplibre-native"
+MLN_LOCAL_REPOSITORY = "/home/edward/Work/vendor/maplibre-native"
 
 # THIS checkout's own build tree.
 #

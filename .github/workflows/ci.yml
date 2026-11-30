@@ -25,7 +25,7 @@ env:
 
 jobs:
   check:
-    name: Fast Linux check
+    name: Linux check and tests
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -89,6 +89,14 @@ jobs:
           # vendored build script reads an empty value as "managed checkout".
           MLN_LOCAL_REPOSITORY: ""
         run: cargo check --locked --features maplibre_native/vulkan
+
+      - name: Run unit and binary tests
+        env:
+          MLN_LOCAL_REPOSITORY: ""
+          # GPUI's test platform is headless, but the software rasteriser keeps
+          # any graphics probe deterministic on a runner with no GPU.
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: cargo test --locked --lib --bins --features maplibre_native/vulkan
 
   notices:
     name: Generate dependency notices

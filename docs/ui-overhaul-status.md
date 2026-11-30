@@ -1,4 +1,9 @@
-# UI overhaul — status and continuation
+# UI overhaul — status and continuation (historical)
+
+> This file predates the GPUI cutover. References to egui, `chrome.rs`,
+> `tokens.rs`, and `proto/p5-epaint` describe the old shell. Keep the decided
+> rules and the traps as history; the current shell is `src/shell_gpui.rs`
+> and ADR-0020 is the cutover record.
 
 An overhaul of the command console's information architecture, in progress.
 This file is the map: what is decided, what is built, what is not, and what

@@ -35,7 +35,7 @@ use maplibre_native::{
 /// them, and one definition has to serve both shells.
 pub use crate::map_geometry::{
     anchor_center, meters_per_pixel, pan_center, project_mercator, unproject_mercator, Rect,
-    EARTH_EQUATOR_M, GESTURE_PUMP, JUMP_PUMP, MAP_CENTER, MAP_FRAME_INTERVAL, MAP_H,
+    EARTH_EQUATOR_M, GESTURE_PUMP, JUMP_PUMP, MAP_CENTER, MAP_H,
     MAP_RESIZE_SETTLE, MAP_STYLE, MAP_W, MAP_ZOOM, MAX_MERCATOR_LAT, WHEEL_ZOOM_STEP,
     WORLD_BASE_PX,
 };
@@ -1135,10 +1135,14 @@ pub fn rotated_unit_quad_with_forward_heading(
     // No course known: draw on the asset's own forward axis (east),
     // and let the Inspector say the heading is unknown. An un-turned
     // image is a real state, not a north-pointing one.
+    // These are screen-space vertices, so the trigonometry runs in f64 even
+    // though a heading is published as f32. Cardinal headings are exact
+    // inputs, and f32 `sin_cos` leaves enough error at a quarter turn to fail
+    // the compass test's 1e-6 tolerance; f64 keeps the geometry exact.
     let rot = heading_deg
-        .map(|heading| (heading - forward_heading_deg).rem_euclid(360.0))
+        .map(|heading| (heading as f64 - forward_heading_deg as f64).rem_euclid(360.0))
         .unwrap_or(0.0);
-    let rad = rot.to_radians() as f64;
+    let rad = rot.to_radians();
     let (sin, cos) = rad.sin_cos();
     let half_l = length_px / 2.0;
     let half_b = beam_px / 2.0;
@@ -1994,6 +1998,12 @@ mod tests {
         ((bow.0 - stern.0).atan2(-(bow.1 - stern.1)).to_degrees()).rem_euclid(360.0)
     }
 
+    /// Angular distance, so 359.999... and 0.000... compare as the same
+    /// bearing. A compass wrap is not a rotation error.
+    fn compass_error(a: f64, b: f64) -> f64 {
+        ((a - b + 180.0).rem_euclid(360.0) - 180.0).abs()
+    }
+
     /// LOD from a footprint in pixels, with no projection involved —
     /// the thresholds are the thing under test.
     fn lod_at(footprint_px: f64, current: Option<UnitLod>) -> UnitLod {
@@ -2223,7 +2233,7 @@ mod tests {
             let q = rotated_unit_quad(c, 40.0, 10.0, Some(heading)).expect("quad");
             let got = bow_compass_deg(&q);
             assert!(
-                (got - want).abs() < 1e-6,
+                compass_error(got, want) < 1e-6,
                 "heading {heading} ({name}) pointed {got}, wanted {want}"
             );
         }
@@ -2260,8 +2270,8 @@ mod tests {
             0.0,
         )
         .expect("native");
-        assert!((bow_compass_deg(&default) - 0.0).abs() < 1e-6);
-        assert!((bow_compass_deg(&native) - 90.0).abs() < 1e-6);
+        assert!(compass_error(bow_compass_deg(&default), 0.0) < 1e-6);
+        assert!(compass_error(bow_compass_deg(&native), 90.0) < 1e-6);
     }
 
     /// An unknown course draws neutral, which is NOT north: the image
@@ -2271,7 +2281,10 @@ mod tests {
     #[test]
     fn missing_heading_draws_neutral_not_north() {
         let q = rotated_unit_quad((0.0, 0.0), 40.0, 10.0, None).expect("quad");
-        assert!((bow_compass_deg(&q) - 90.0).abs() < 1e-6, "native east, not north");
+        assert!(
+            compass_error(bow_compass_deg(&q), 90.0) < 1e-6,
+            "native east, not north"
+        );
         assert_eq!(image_heading(None), None);
     }
 

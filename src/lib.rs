@@ -2,13 +2,12 @@
 //!
 //! - [`geo`]: Fix / Ship / Track / Trail model + smoothing (see CONTEXT.md).
 //! - [`gpuprobe`]: `--probe-gpu`, the graphics capability check.
-//! - [`fx`]: the shader seam — additive halos, quality tiers.
-//! - [`camera`]: the eased camera move on an operator recentre.
-//! - [`chrome`]: island and zone chrome — the floating-panel shell (see ADR-0014, ADR-0016).
-//! - [`tokens`]: the palette and the measurements. Leaf: egui only (see ADR-0016).
+//! - [`halo`]: the shader seam — additive halos, quality tiers.
 //! - [`view`]: the palette, metrics and chrome geometry with no toolkit type
-//!   in them. This is the seam the shell migration turns on: egui and GPUI
-//!   both read it, and the chrome geometry is testable with no display.
+//!   in them. The GPUI shell reads it, and the chrome geometry is testable
+//!   with no display.
+//! - [`ink`]: the toolkit boundary where `view`'s plain colours and icons
+//!   become GPUI values.
 //! - [`gamestate`]: the exercise lifecycle as one axis. Leaf: no tfg types.
 //! - [`mode_rules`]: the console's own rules about a mode — which verbs each
 //!   mode earns, and why they are not the server's. Leaf: no tfg types.
@@ -34,9 +33,8 @@
 //!   the one write happens.
 //! - [`backend`]: v0 poll contract: `PollSource`, file replay, HTTP stub.
 //! - [`symbology`]: APP-6C symbol model + generated icon geometry. Leaf: depends on nothing.
-//! - [`shell_gpui`]: the GPUI shell — the island chrome and the U5 parity
-//!   layers, painted from `view`. The cutover's second binary
-//!   (`src/bin/tfg_gpui.rs`) and `proto/gpui-island` both drive this one file.
+//! - [`shell_gpui`]: the GPUI console shell — every surface of the shipped
+//!   application, painted from `view`.
 //! - [`markers`]: the map's marker model — one hull on the map, its
 //!   affiliation vocabulary and the pick order. Toolkit-free; the painters
 //!   stay per-shell (U8 step 4).
@@ -47,11 +45,10 @@
 //!   promotion, and the retirement that keeps the atlas bounded. GPUI-typed by
 //!   design (U6); this is the file U8 moved out of `proto/gpui-map` so the
 //!   shell and the spike drive one implementation.
-//! - [`shell_threads`]: poll/map spawns shared by both shells. Toolkit-free;
-//!   the map spawn follows in U6 when the frame handoff drops egui.
+//! - [`shell_threads`]: the poll and map thread spawns used by the console
+//!   and the command center. Toolkit-free.
 //! - [`picker`]: the Fleet picker's geometry — panel sizing, the column
-//!   widths and the drop rule. Toolkit-free; the first test cluster U8 moved
-//!   off `egui::Context::default()`.
+//!   widths and the drop rule. Toolkit-free.
 //! - [`readiness`]: the execution gate's unknown states — why the last read
 //!   produced no verdict, and what to say while it has not. Toolkit-free.
 //! - [`formation`]: the drop formation — a group dropped on the map, as pure

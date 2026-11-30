@@ -128,21 +128,17 @@ impl MinosMaster {
     /// `echelon_rank`, and the alphabet is not the hierarchy.
     pub fn echelon_levels(&self, token: &str) -> Result<Vec<EchelonLevel>, BackendError> {
         let data = self.get(token, "/hierarchy")?;
-        let mut levels: Vec<EchelonLevel> = data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|h| {
-                Some(EchelonLevel {
-                    id: h["id"].as_i64()?,
-                    name: h["name"].as_str().unwrap_or("").to_string(),
-                    id_name: h["id_name"].as_str().unwrap_or("").to_string(),
-                    echelon_rank: h["echelon_rank"].as_i64().unwrap_or(0),
-                })
-            })
-            .collect();
-        levels.sort_by_key(|l| l.echelon_rank);
+        Self::parse_echelon_levels(data)
+    }
+
+    /// The echelon vocabulary, ordered by rank. A level without an id or
+    /// a rank is refused: an id is how a node names its level, and a
+    /// defaulted rank would reorder the vocabulary silently.
+    fn parse_echelon_levels(data: serde_json::Value) -> Result<Vec<EchelonLevel>, BackendError> {
+        let rows: Vec<EchelonLevelWire> = crate::backend::decode(data)?;
+        let mut levels: Vec<EchelonLevel> =
+            rows.into_iter().map(EchelonLevelWire::into_level).collect();
+        levels.sort_by_key(|level| level.echelon_rank);
         Ok(levels)
     }
 
@@ -507,6 +503,9 @@ impl MinosMaster {
     /// One page walk for small paged endpoints (games, users): 100 rows
     /// a page, stops at the first short page. Permission failures (403)
     /// surface as errors — the UI degrades to the game roster instead.
+    /// A `data` block that is not an array is a decode failure, never an
+    /// empty list: "nothing here" and "this answer is not a list" are
+    /// different facts and a caller can only act on the first.
     fn paged(&self, token: &str, path: &str) -> Result<Vec<serde_json::Value>, BackendError> {
         let mut out = Vec::new();
         let sep = if path.contains('?') { '&' } else { '?' };
@@ -515,7 +514,7 @@ impl MinosMaster {
                 token,
                 &format!("{path}{sep}page_size=100&page_number={page}"),
             )?;
-            let list = data.as_array().cloned().unwrap_or_default();
+            let list: Vec<serde_json::Value> = crate::backend::decode(data)?;
             let short = list.len() < 100;
             out.extend(list);
             if short {
@@ -545,10 +544,14 @@ impl MinosMaster {
     /// its own token to find out.
     pub fn me(&self, token: &str) -> Result<(i64, String), BackendError> {
         let data = self.get(token, "/users/me")?;
-        Ok((
-            data["id"].as_i64().unwrap_or(0),
-            data["name"].as_str().unwrap_or("").to_string(),
-        ))
+        Self::parse_me(data)
+    }
+
+    /// Who the server says the caller is. The id is the seat identity,
+    /// so it is required; the display name may be absent.
+    fn parse_me(data: serde_json::Value) -> Result<(i64, String), BackendError> {
+        let wire: MeWire = crate::backend::decode(data)?;
+        Ok((wire.id, wire.name))
     }
 
     pub fn games_list(&self, token: &str) -> Result<Vec<GameRow>, BackendError> {
@@ -577,11 +580,10 @@ impl MinosMaster {
             }
             _ => "/games".to_string(),
         };
-        Ok(self
-            .paged(token, &path)?
-            .iter()
-            .filter_map(Self::parse_game_row)
-            .collect())
+        self.paged(token, &path)?
+            .into_iter()
+            .map(Self::parse_game_row)
+            .collect()
     }
 
     /// One row of the game list.
@@ -590,15 +592,9 @@ impl MinosMaster {
     /// `ORIGIN` column has no API backing and is dropped; `WHEN` is this
     /// field). It rides as the server's own stamp — the console renders the
     /// instant rather than re-deriving a date from it.
-    fn parse_game_row(g: &serde_json::Value) -> Option<GameRow> {
-        Some(GameRow {
-            id: g["id"].as_i64()?,
-            name: g["name"].as_str().unwrap_or("").to_string(),
-            state: g["state"].as_str().unwrap_or("").to_string(),
-            mode: g["mode"].as_str().unwrap_or("").to_string(),
-            created_at: g["created_at"].as_str().unwrap_or("").to_string(),
-            updated_at: g["updated_at"].as_str().unwrap_or("").to_string(),
-        })
+    fn parse_game_row(data: serde_json::Value) -> Result<GameRow, BackendError> {
+        let wire: GameRowWire = crate::backend::decode(data)?;
+        Ok(wire.into_row())
     }
 
     /// Backend user directory (session-users ticket): live-read, paged,
@@ -628,119 +624,50 @@ impl MinosMaster {
         } else {
             format!("/users?{}", qs.join("&"))
         };
-        Ok(self
-            .paged(token, &path)?
-            .iter()
-            .filter_map(|u| {
-                Some(BackendUser {
-                    id: u["id"].as_i64()?,
-                    username: Self::str_of(u, "username").unwrap_or_default(),
-                    name: Self::str_of(u, "name").unwrap_or_default(),
-                    nrp: Self::str_of(u, "nrp").unwrap_or_default(),
-                    pangkat: Self::str_of(u, "pangkat").unwrap_or_default(),
-                    satuan: Self::str_of(u, "satuan").unwrap_or_default(),
-                    jabatan: Self::str_of(u, "jabatan").unwrap_or_default(),
-                    status_id: u["status"]["id"].as_i64(),
-                    status_name: u["status"]["name"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect())
+        self.paged(token, &path)?
+            .into_iter()
+            .map(Self::parse_user_row)
+            .collect()
+    }
+
+    /// One directory row. The account id is the identity seating binds
+    /// to, so a row without one is refused rather than quietly dropped;
+    /// the personnel prose and the optional status lookup may be absent.
+    fn parse_user_row(data: serde_json::Value) -> Result<BackendUser, BackendError> {
+        let wire: BackendUserWire = crate::backend::decode(data)?;
+        Ok(wire.into_user())
     }
 
     /// One roster row, parsed for the read and for every write that
     /// answers with the whole roster (latest contract: seat / role
     /// change / remove all return it — no read-after-write).
-    fn parse_roster(v: &serde_json::Value) -> Vec<Participant> {
-        // The roster is WRAPPED. `GET /games/{id}/participants` answers
-        // `{"data": {"participants": [...]}}`, so after the envelope is
-        // unwrapped the value is an object, not an array — and `as_array()`
-        // on it returned None, which turned a seated roster into an empty one
-        // with no error anywhere.
-        //
-        // Found by driving: the seat was in the database (`seat.py` printed
-        // it, and the API still returns it) while the island said "0 SEATED".
-        // An empty roster is the one answer an operator cannot act on, so the
-        // shape is read both ways rather than assumed.
-        let rows = v
-            .as_array()
-            .cloned()
-            .unwrap_or_else(|| v["participants"].as_array().cloned().unwrap_or_default());
-        rows.iter()
-            .filter_map(|p| {
-                Some(Participant {
-                    user_id: p["id_user"].as_i64()?,
-                    user_name: p["user_name"].as_str().unwrap_or("").to_string(),
-                    role_id: p["id_game_role"].as_i64().unwrap_or(0),
-                    role_name: p["role_name"].as_str().unwrap_or("").to_string(),
-                    judge: p["is_judge_side"].as_bool().unwrap_or(false),
-                    ready: p["is_ready"].as_bool().unwrap_or(false),
-                    joined_at: p["joined_at"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(|s| s.to_string()),
-                    call_sign: p["call_sign"]
-                        .as_str()
-                        .or_else(|| p["callsign"].as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                })
-            })
-            .collect()
+    ///
+    /// The server answers either the wrapped object (`participants`) or a
+    /// bare array. Both are decoded into the same rows, but an answer that
+    /// is neither shape is now a decode failure: an empty roster is the one
+    /// answer an operator cannot act on, and the client must not invent it.
+    fn parse_roster(data: serde_json::Value) -> Result<Vec<Participant>, BackendError> {
+        let wire: RosterWire = crate::backend::decode(data)?;
+        Ok(wire
+            .into_rows()
+            .into_iter()
+            .map(ParticipantWire::into_participant)
+            .collect())
     }
 
     /// One game piece row, parsed for the read and for the commander
     /// write (whose response is the refreshed units array).
-    fn parse_units(v: &serde_json::Value) -> Vec<GameUnit> {
-        v.as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Self::parse_unit)
-            .collect()
-    }
-
-    /// One piece row. The row says THREE things about embarkation and they
-    /// are different facts, so each keeps its own name:
+    ///
+    /// The row says THREE things about embarkation and they are different
+    /// facts, so each keeps its own name:
     ///
     /// - `id_host` / `host_name` — where the piece IS in this exercise;
     /// - `register_host_id` / `register_host_name` — where the FLEET
     ///   REGISTER says it belongs, whether or not it is there;
     /// - `register_contents` — what the register says THIS hull carries,
     ///   with `in_game` telling which of those are already pieces here.
-    ///
-    /// The register's copy is what a deployment brings along: assigning a
-    /// hull with `with_contents` puts every one of them in the exercise,
-    /// aboard her, in the same write.
-    fn parse_unit(u: &serde_json::Value) -> Option<GameUnit> {
-        Some(GameUnit {
-            unit_id: u["id_unit"].as_i64()?,
-            unit_name: u["unit_name"].as_str().unwrap_or("").to_string(),
-            hull_number: u["hull_number"].as_str().unwrap_or("").to_string(),
-            class_name: u["unit_class_name"].as_str().unwrap_or("").to_string(),
-            commander_id: u["id_commander"].as_i64(),
-            commander_name: u["commander_name"].as_str().unwrap_or("").to_string(),
-            hierarchy_node: u["id_hierarchy_node"].as_i64(),
-            host: u["id_host"].as_i64(),
-            host_name: u["host_name"].as_str().unwrap_or("").to_string(),
-            register_host: u["register_host_id"].as_i64(),
-            register_host_name: u["register_host_name"].as_str().unwrap_or("").to_string(),
-            register_contents: u["register_contents"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|c| {
-                    Some(RegisterContent {
-                        unit_id: c["id_unit"].as_i64()?,
-                        unit_name: c["unit_name"].as_str().unwrap_or("").to_string(),
-                        hull_number: c["hull_number"].as_str().unwrap_or("").to_string(),
-                        in_game: c["in_game"].as_bool().unwrap_or(false),
-                        host: c["id_host"].as_i64(),
-                        host_name: c["host_name"].as_str().unwrap_or("").to_string(),
-                    })
-                })
-                .collect(),
-        })
+    fn parse_units(data: serde_json::Value) -> Result<Vec<GameUnit>, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// One game's roster (staff-facing): exercise side first by server order.
@@ -750,7 +677,7 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<Vec<Participant>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/participants"))?;
-        Ok(Self::parse_roster(&data))
+        Self::parse_roster(data)
     }
 
     /// Seat somebody in a game (planning|preparation only, one role per
@@ -769,7 +696,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/participants"),
             serde_json::json!({ "id_user": user_id, "id_game_role": role_id, "call_sign": call_sign }),
         )?;
-        Ok(Self::parse_roster(&data))
+        Self::parse_roster(data)
     }
 
     /// Move somebody to another game role (planning|preparation). The
@@ -787,7 +714,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/participants/{user_id}"),
             serde_json::json!({ "id_game_role": role_id }),
         )?;
-        Ok(Self::parse_roster(&data))
+        Self::parse_roster(data)
     }
 
     /// Take somebody off the roster (hard delete, idempotent — an absent
@@ -799,7 +726,7 @@ impl MinosMaster {
         user_id: i64,
     ) -> Result<Vec<Participant>, BackendError> {
         let data = self.delete(token, &format!("/games/{game_id}/participants/{user_id}"))?;
-        Ok(Self::parse_roster(&data))
+        Self::parse_roster(data)
     }
 
     /// A game's seating roles: the ids the roster writes validate
@@ -808,7 +735,7 @@ impl MinosMaster {
     /// seating with a helper id answers 409 when they differ.
     pub fn game_roles(&self, token: &str, game_id: i64) -> Result<Vec<GameRole>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/roles"))?;
-        Ok(Self::parse_game_roles(&data))
+        Self::parse_game_roles(data)
     }
 
     /// The game-role TEMPLATES: the vocabulary a draft seats from before a game
@@ -822,29 +749,15 @@ impl MinosMaster {
     /// `MasterTransport`'s role map is for.
     pub fn game_role_templates(&self, token: &str) -> Result<Vec<GameRole>, BackendError> {
         let data = self.get(token, "/game-roles")?;
-        Ok(Self::parse_game_roles(&data))
+        Self::parse_game_roles(data)
     }
 
     /// Game roles arrive two ways — a bare array, or an object holding
-    /// `game_roles` — so both shapes read rather than one assumed.
-    fn parse_game_roles(v: &serde_json::Value) -> Vec<GameRole> {
-        let rows = v.as_array().cloned().unwrap_or_else(|| {
-            v["game_roles"]
-                .as_array()
-                .or_else(|| v["data"].as_array())
-                .cloned()
-                .unwrap_or_default()
-        });
-        rows.iter()
-            .filter_map(|r| {
-                Some(GameRole {
-                    id: r["id"].as_i64()?,
-                    name: Self::str_of(r, "name").unwrap_or_default(),
-                    id_name: Self::str_of(r, "id_name").unwrap_or_default(),
-                    judge: r["is_judge_side"].as_bool(),
-                })
-            })
-            .collect()
+    /// `game_roles` (or `data`) — so both shapes read rather than one
+    /// assumed. A row without an id is an error, not a seat nobody can use.
+    fn parse_game_roles(data: serde_json::Value) -> Result<Vec<GameRole>, BackendError> {
+        let wire: GameRoleBookWire = crate::backend::decode(data)?;
+        wire.into_roles()
     }
 
     /// A game's order of battle with current commanders.
@@ -854,7 +767,7 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<Vec<GameUnit>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/units"))?;
-        Ok(Self::parse_units(&data))
+        Self::parse_units(data)
     }
 
     /// Hand a game piece to a commander (planning|preparation). The new
@@ -872,7 +785,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}"),
             serde_json::json!({ "id_commander": commander_id }),
         )?;
-        Ok(Self::parse_units(&data))
+        Self::parse_units(data)
     }
 
     /// Create a game session (the concept's "Create Game"): born in
@@ -889,14 +802,8 @@ impl MinosMaster {
     /// the door does not have to be repaired in a second panel afterwards.
     pub fn create_game(&self, token: &str, req: &NewGame) -> Result<GameRow, BackendError> {
         let data = self.post(token, "/games", new_game_body(req))?;
-        Ok(GameRow {
-            id: data["id"].as_i64().unwrap_or(0),
-            name: data["name"].as_str().unwrap_or("").to_string(),
-            state: data["state"].as_str().unwrap_or("planning").to_string(),
-            mode: data["mode"].as_str().unwrap_or("").to_string(),
-            created_at: data["created_at"].as_str().unwrap_or("").to_string(),
-            updated_at: data["updated_at"].as_str().unwrap_or("").to_string(),
-        })
+        let wire: GameRowWire = crate::backend::decode(data)?;
+        Ok(wire.into_row())
     }
 
     /// Put a hull into a game as a commanded piece
@@ -933,7 +840,7 @@ impl MinosMaster {
             body["with_contents"] = serde_json::Value::Bool(true);
         }
         let data = self.post(token, &format!("/games/{game_id}/units"), body)?;
-        Ok(Self::parse_units(&data))
+        Self::parse_units(data)
     }
 
     /// Take a hull out of a game (hard delete, idempotent — an absent
@@ -945,7 +852,7 @@ impl MinosMaster {
         unit_id: i64,
     ) -> Result<Vec<GameUnit>, BackendError> {
         let data = self.delete(token, &format!("/games/{game_id}/units/{unit_id}"))?;
-        Ok(Self::parse_units(&data))
+        Self::parse_units(data)
     }
 
     /// WHETHER ONE ROLE holds the transition grant, by the server's own matrix.
@@ -1034,14 +941,8 @@ impl MinosMaster {
             &format!("/games/{game_id}/transitions"),
             serde_json::json!({ "to": to }),
         )?;
-        Ok(GameRow {
-            id: data["id"].as_i64().unwrap_or(game_id),
-            name: data["name"].as_str().unwrap_or("").to_string(),
-            state: data["state"].as_str().unwrap_or(to).to_string(),
-            mode: data["mode"].as_str().unwrap_or("").to_string(),
-            created_at: data["created_at"].as_str().unwrap_or("").to_string(),
-            updated_at: data["updated_at"].as_str().unwrap_or("").to_string(),
-        })
+        let wire: GameRowWire = crate::backend::decode(data)?;
+        Ok(wire.into_row())
     }
 
     /// One game's authoritative state (H1): `GET /games/{id}` unwraps
@@ -1051,57 +952,15 @@ impl MinosMaster {
     /// transition another client made.
     pub fn game_detail(&self, token: &str, game_id: i64) -> Result<GameDetail, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}"))?;
-        Ok(Self::parse_game_detail(&data, game_id))
+        Self::parse_game_detail(data)
     }
 
     /// One game detail read, shared by the hold projection and the
     /// update answer (the mutation re-reads and returns the same
     /// shape the detail endpoint serves).
-    fn parse_game_detail(v: &serde_json::Value, fallback_id: i64) -> GameDetail {
-        // Three-state text is OMISSION, so it needs a different read from the
-        // plain prose. `description`/`purpose`/`target` are always sent, so
-        // absent means empty; `area`/`map_tag` are omitted both when unset
-        // AND when withheld from a participant, and the two are
-        // indistinguishable from here — see `GameDetail::area_is_withheld`.
-        let absent_when_unset = |key: &str| {
-            v[key]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-        };
-        GameDetail {
-            id: v["id"].as_i64().unwrap_or(fallback_id),
-            name: v["name"].as_str().unwrap_or("").to_string(),
-            mode: v["mode"].as_str().unwrap_or("").to_string(),
-            state: v["state"].as_str().unwrap_or("").to_string(),
-            description: v["description"].as_str().unwrap_or("").to_string(),
-            purpose: v["purpose"].as_str().unwrap_or("").to_string(),
-            target: v["target"].as_str().unwrap_or("").to_string(),
-            area: absent_when_unset("area"),
-            map_tag: absent_when_unset("map_tag"),
-            overlay_text: absent_when_unset("overlay_text"),
-            window: Self::parse_window(v),
-            pace: v["pace"].as_str().and_then(GamePace::parse),
-            time_factor: v["time_factor"].as_f64().unwrap_or(0.0),
-            max_echelon_rank: v["max_echelon_rank"].as_i64(),
-            room_key: v["room_key"].as_str().map(|s| s.to_string()),
-        }
-    }
-
-    /// The four clock fields read as one window.
-    ///
-    /// Absent is the wire's own word for unset — Minos omits rather than
-    /// nulls — so a missing key and an explicit null read alike. That is the
-    /// right answer for both: neither is a value, and neither is the empty
-    /// string, which would be a window that ran for no time at all.
-    fn parse_window(v: &serde_json::Value) -> TimeWindow {
-        let t = |key: &str| v[key].as_str().map(|s| s.to_string());
-        TimeWindow {
-            actual_start: t("actual_start"),
-            actual_end: t("actual_end"),
-            assumed_start: t("assumed_start"),
-            assumed_end: t("assumed_end"),
-        }
+    fn parse_game_detail(data: serde_json::Value) -> Result<GameDetail, BackendError> {
+        let wire: GameDetailWire = crate::backend::decode(data)?;
+        Ok(wire.into_detail())
     }
 
     /// Partial game edit (admin ticket): the six text fields the
@@ -1147,7 +1006,7 @@ impl MinosMaster {
             &format!("/games/{game_id}"),
             serde_json::Value::Object(body),
         )?;
-        Ok(Self::parse_game_detail(&data, game_id))
+        Self::parse_game_detail(data)
     }
 
     /// Discard a game (admin ticket): planning-only, soft server-side
@@ -1169,7 +1028,7 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<PlacementList, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/placements"))?;
-        Ok(Self::parse_placements(&data))
+        Self::parse_placements(data)
     }
 
     /// Put a hull at its starting coordinates (C2: planning|preparation
@@ -1189,7 +1048,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}/placement"),
             serde_json::json!({ "latitude": latitude, "longitude": longitude }),
         )?;
-        Ok(Self::parse_placements(&data))
+        Self::parse_placements(data)
     }
 
     /// Take a hull off the map (idempotent — unplaced stays unplaced).
@@ -1204,7 +1063,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/units/{unit_id}/placement"),
         )?;
-        Ok(Self::parse_placements(&data))
+        Self::parse_placements(data)
     }
 
     /// Add a node to a game's task organisation (planning|preparation
@@ -1244,7 +1103,7 @@ impl MinosMaster {
             body["note"] = serde_json::Value::String(note.to_string());
         }
         let data = self.post(token, &format!("/games/{game_id}/hierarchy"), body)?;
-        Ok(Self::parse_hierarchy_forest(&data))
+        Self::parse_hierarchy_forest(data)
     }
 
     /// Rename a node (planning|preparation only). Every field the update
@@ -1410,7 +1269,7 @@ impl MinosMaster {
             "/games/join",
             serde_json::json!({ "room_key": room_key }),
         )?;
-        Self::parse_join(&data)
+        Self::parse_join(data)
     }
 
     /// Declare (PUT) or withdraw (DELETE) the CALLER's own readiness
@@ -1429,7 +1288,7 @@ impl MinosMaster {
         } else {
             self.delete(token, &format!("/games/{game_id}/readiness"))?
         };
-        Self::parse_join(&data)
+        Self::parse_join(data)
     }
 
     /// Give a heading and speed to a hull the caller commands (C3).
@@ -1873,7 +1732,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/participants/{user_id}/call-sign"),
             serde_json::json!({ "call_sign": call_sign }),
         )?;
-        Ok(Self::parse_roster(&data))
+        Self::parse_roster(data)
     }
 
     /// Where the fleet is at one assumed instant (C3): the plot read.
@@ -1964,14 +1823,14 @@ impl MinosMaster {
     /// read, and its answer is the GameClock to display.
     pub fn pause_game(&self, token: &str, game_id: i64) -> Result<GameClock, BackendError> {
         let data = self.post_empty(token, &format!("/games/{game_id}/pause"))?;
-        Ok(Self::parse_clock(&data))
+        Self::parse_clock(data)
     }
 
     /// Restart the scenario clock at the chosen rate and reopen the
     /// exercise to orders (H2). Answers the GameClock.
     pub fn resume_game(&self, token: &str, game_id: i64) -> Result<GameClock, BackendError> {
         let data = self.post_empty(token, &format!("/games/{game_id}/resume"))?;
-        Ok(Self::parse_clock(&data))
+        Self::parse_clock(data)
     }
 
     /// Change how fast the scenario clock runs (H2, must be > 0 — zero
@@ -1989,34 +1848,15 @@ impl MinosMaster {
             &format!("/games/{game_id}/time-factor"),
             serde_json::json!({ "time_factor": factor }),
         )?;
-        Ok(Self::parse_clock(&data))
+        Self::parse_clock(data)
     }
 
     /// The clock answer shared by pause, resume, and factor writes.
     /// `running` comes from the last segment by contract — while held
     /// it disagrees with `time_factor`, and that disagreement IS the
     /// paused state, not a parse problem.
-    fn parse_clock(v: &serde_json::Value) -> GameClock {
-        GameClock {
-            state: v["state"].as_str().unwrap_or("").to_string(),
-            actual_start: v["actual_start"].as_str().map(|s| s.to_string()),
-            assumed_start: v["assumed_start"].as_str().map(|s| s.to_string()),
-            assumed_now: v["assumed_now"].as_str().map(|s| s.to_string()),
-            time_factor: v["time_factor"].as_f64().unwrap_or(0.0),
-            accepting_actions: v["accepting_actions"].as_bool().unwrap_or(false),
-            running: v["running"].as_bool().unwrap_or(false),
-            segments: v["segments"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|s| GameClockSegment {
-                    factor: s["factor"].as_f64().unwrap_or(0.0),
-                    effective_from: s["effective_from"].as_str().unwrap_or("").to_string(),
-                    source: s["source"].as_str().unwrap_or("").to_string(),
-                })
-                .collect(),
-        }
+    fn parse_clock(data: serde_json::Value) -> Result<GameClock, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// Send a message into a game (#99): telegram or administrative,
@@ -2086,8 +1926,7 @@ impl MinosMaster {
             }
         }
         let data = self.post(token, &format!("/games/{game_id}/messages"), body)?;
-        Self::parse_inbox(&data)
-            .ok_or_else(|| BackendError::Other("send answer without a message".to_string()))
+        Self::parse_inbox(data)
     }
 
     /// One inbox page (#99): the messages the caller may see, newest
@@ -2137,20 +1976,19 @@ impl MinosMaster {
             .bearer_auth(token)
             .send()?;
         let (data, meta) = unwrap_envelope_page(resp)?;
-        let messages = data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|m| Self::parse_inbox(m))
+        let messages = crate::backend::decode::<Vec<InboxMsgWire>>(data)?
+            .into_iter()
+            .map(InboxMsgWire::into_message)
             .collect();
+        let meta: Option<InboxMetaWire> = crate::backend::decode(meta)?;
+        let meta = meta.unwrap_or_default();
         Ok(InboxPage {
             messages,
-            total_records: meta["total_records"].as_u64().unwrap_or(0),
-            total_pages: meta["total_pages"].as_u64().unwrap_or(1),
-            current_page: meta["current_page"].as_u64().unwrap_or(page),
-            has_next: meta["has_next_page"].as_bool().unwrap_or(false),
-            has_prev: meta["has_previous_page"].as_bool().unwrap_or(false),
+            total_records: meta.total_records.unwrap_or(0),
+            total_pages: meta.total_pages.unwrap_or(1),
+            current_page: meta.current_page.unwrap_or(page),
+            has_next: meta.has_next_page.unwrap_or(false),
+            has_prev: meta.has_previous_page.unwrap_or(false),
         })
     }
 
@@ -2163,8 +2001,7 @@ impl MinosMaster {
         message_id: i64,
     ) -> Result<InboxMsg, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/messages/{message_id}"))?;
-        Self::parse_inbox(&data)
-            .ok_or_else(|| BackendError::Other(format!("message #{message_id} unreadable")))
+        Self::parse_inbox(data)
     }
 
     /// Delete one message (messages ticket): a sender's withdrawal
@@ -2187,9 +2024,7 @@ impl MinosMaster {
         message_id: i64,
     ) -> Result<InboxMsg, BackendError> {
         let data = self.delete(token, &format!("/games/{game_id}/messages/{message_id}"))?;
-        Self::parse_inbox(&data).ok_or_else(|| {
-            BackendError::Other(format!("message #{message_id} unreadable after delete"))
-        })
+        Self::parse_inbox(data)
     }
 
     /// Delete one message and report WHICH branch the server took.
@@ -2222,18 +2057,12 @@ impl MinosMaster {
     /// console never hard-codes a number the server may change.
     pub fn message_degrees(&self, token: &str) -> Result<Vec<MsgDegree>, BackendError> {
         let data = self.get(token, "/helpers")?;
-        Ok(data["helpers"]["message_degrees"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|d| {
-                Some(MsgDegree {
-                    id: d["id"].as_i64()?,
-                    name: d["name"].as_str().unwrap_or("").to_string(),
-                    label: d["id_name"].as_str().unwrap_or("").to_string(),
-                })
-            })
+        let wire: HelperCatalogueWire = crate::backend::decode(data)?;
+        Ok(wire
+            .helpers
+            .message_degrees
+            .into_iter()
+            .map(MsgDegreeWire::into_degree)
             .collect())
     }
 
@@ -2279,24 +2108,31 @@ impl MinosMaster {
             .bearer_auth(token)
             .send()?;
         let (data, meta) = unwrap_envelope_page(resp)?;
-        let events = data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|e| {
-                Some(TimelineEvent {
-                    id: e["id"].as_str()?.to_string(),
-                    etype: e["type"].as_str().unwrap_or("").to_string(),
-                    assumed_at: e["assumed_at"].as_str().unwrap_or("").to_string(),
-                    data: e["data"].clone(),
-                })
-            })
-            .collect();
+        Self::parse_timeline_page(data, meta)
+    }
+
+    /// One timeline page. Every event carries its id, kind, and scenario
+    /// instant; the payload may be absent. A page that says there is more
+    /// but offers no cursor is refused, because the load-more control
+    /// would otherwise stop without saying why.
+    fn parse_timeline_page(
+        data: serde_json::Value,
+        meta: serde_json::Value,
+    ) -> Result<TimelinePage, BackendError> {
+        let events: Vec<TimelineEventWire> = crate::backend::decode(data)?;
+        let meta: TimelineMetaWire = crate::backend::decode(meta)?;
+        if meta.has_more && meta.next_cursor.is_none() {
+            return Err(BackendError::Other(
+                "malformed Minos timeline page: has_more without a next_cursor".to_string(),
+            ));
+        }
         Ok(TimelinePage {
-            events,
-            next_cursor: meta["next_cursor"].as_str().map(|s| s.to_string()),
-            has_more: meta["has_more"].as_bool().unwrap_or(false),
+            events: events
+                .into_iter()
+                .map(TimelineEventWire::into_event)
+                .collect(),
+            next_cursor: meta.next_cursor,
+            has_more: meta.has_more,
         })
     }
 
@@ -2318,25 +2154,14 @@ impl MinosMaster {
             path += &format!("&id_author={a}");
         }
         let data = self.get(token, &path)?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                Some(Review {
-                    id: r["id"].as_i64()?,
-                    personnel_id: r["personnel"]["id"].as_i64().unwrap_or(0),
-                    personnel_name: r["personnel"]["name"].as_str().unwrap_or("").to_string(),
-                    author_id: r["author"]["id"].as_i64().unwrap_or(0),
-                    author_name: r["author"]["name"].as_str().unwrap_or("").to_string(),
-                    body: r["body"].as_str().unwrap_or("").to_string(),
-                    revised: r["revised"].as_bool().unwrap_or(false),
-                    created_at: r["created_at"].as_str().unwrap_or("").to_string(),
-                    updated_at: r["updated_at"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect())
+        Self::parse_reviews(data)
+    }
+
+    /// A review list. The same wire as one review, so a row without its
+    /// subject or author fails the list instead of dropping out of it.
+    fn parse_reviews(data: serde_json::Value) -> Result<Vec<Review>, BackendError> {
+        let rows: Vec<ReviewWire> = crate::backend::decode(data)?;
+        Ok(rows.into_iter().map(ReviewWire::into_review).collect())
     }
 
     /// File one review: subject plus free-text body. The author is the
@@ -2354,7 +2179,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/review"),
             serde_json::json!({ "id_personnel": personnel_id, "body": body }),
         )?;
-        Ok(Self::parse_review(&data, personnel_id))
+        Self::parse_review(data)
     }
 
     /// Revise one review's words (subject is fixed at filing). The
@@ -2372,23 +2197,15 @@ impl MinosMaster {
             &format!("/games/{game_id}/review/{review_id}"),
             serde_json::json!({ "body": body }),
         )?;
-        Ok(Self::parse_review(&data, 0))
+        Self::parse_review(data)
     }
 
-    /// One review answer, filed or revised: every field always
-    /// present, `revised` derived server-side.
-    fn parse_review(v: &serde_json::Value, personnel_fallback: i64) -> Review {
-        Review {
-            id: v["id"].as_i64().unwrap_or(0),
-            personnel_id: v["personnel"]["id"].as_i64().unwrap_or(personnel_fallback),
-            personnel_name: v["personnel"]["name"].as_str().unwrap_or("").to_string(),
-            author_id: v["author"]["id"].as_i64().unwrap_or(0),
-            author_name: v["author"]["name"].as_str().unwrap_or("").to_string(),
-            body: v["body"].as_str().unwrap_or("").to_string(),
-            revised: v["revised"].as_bool().unwrap_or(false),
-            created_at: v["created_at"].as_str().unwrap_or("").to_string(),
-            updated_at: v["updated_at"].as_str().unwrap_or("").to_string(),
-        }
+    /// One review answer, filed or revised: the subject and author are
+    /// identities, so both are required; the body and the derived flag
+    /// may be absent.
+    fn parse_review(data: serde_json::Value) -> Result<Review, BackendError> {
+        let wire: ReviewWire = crate::backend::decode(data)?;
+        Ok(wire.into_review())
     }
 
     /// Hull pictures manifest (images ticket): which hulls have a
@@ -2397,53 +2214,21 @@ impl MinosMaster {
     /// no request. The version answers staleness without headers.
     pub fn unit_image_manifest(&self, token: &str) -> Result<ImageManifest, BackendError> {
         let data = self.get(token, "/assets/unit-images/manifest")?;
-        Ok(Self::parse_image_manifest(&data))
+        Self::parse_image_manifest(data)
     }
 
     /// The manifest read, split from the transport so it is testable
-    /// against raw JSON. Pure projection: no defaults, no invention.
-    pub fn parse_image_manifest(data: &serde_json::Value) -> ImageManifest {
+    /// against raw JSON. The ETag, both counts, and every entry's
+    /// identity and file facts are required; only the human label and
+    /// the published measurements may be absent.
+    pub fn parse_image_manifest(data: serde_json::Value) -> Result<ImageManifest, BackendError> {
         // The ETag is Minos' content identity: it covers the missing
         // count and every entry's path, type, size, update time, and
         // published physical measurements. `content_changed_at` is only
         // the newest included content clock and may stay fixed while the
         // set of pictures changes.
-        let version = data["etag"].as_str().unwrap_or("").to_string();
-        let entries = data["entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|e| {
-                Some(UnitImageEntry {
-                    asset_kind: e["asset_kind"].as_str().unwrap_or("").to_string(),
-                    unit_id: e["id_unit"].as_i64()?,
-                    name: e["name"].as_str().unwrap_or("").to_string(),
-                    hull_number: e["hull_number"].as_str().map(|s| s.to_string()),
-                    file_name: e["file_name"].as_str().unwrap_or("").to_string(),
-                    content_type: e["content_type"].as_str().unwrap_or("").to_string(),
-                    size_bytes: e["size_bytes"].as_i64().unwrap_or(0),
-                    // Intrinsic dimensions ride the manifest so the
-                    // renderer can size the asset before its bytes
-                    // arrive. Validation policy belongs to the
-                    // renderer, not to transport parsing.
-                    width_px: e["width_px"].as_u64().map(|v| v as u32),
-                    height_px: e["height_px"].as_u64().map(|v| v as u32),
-                    // Physical measurements are part of the manifest
-                    // contract when Minos publishes them. Keep null and
-                    // malformed values as unknown; the map layer will
-                    // refuse to project a partial or non-positive size.
-                    loa_m: e["loa_m"].as_f64(),
-                    beam_m: e["beam_m"].as_f64(),
-                })
-            })
-            .collect();
-        ImageManifest {
-            version,
-            entry_count: data["entry_count"].as_i64().unwrap_or(0) as usize,
-            units_without_image: data["units_without_image_count"].as_i64().unwrap_or(0),
-            entries,
-        }
+        let wire: ImageManifestWire = crate::backend::decode(data)?;
+        Ok(wire.into_manifest())
     }
 
     /// One hull's temporary picture URL (images ticket): presigned,
@@ -2470,44 +2255,24 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<Vec<HierarchyNode>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/hierarchy"))?;
-        Ok(Self::parse_hierarchy_forest(&data))
+        Self::parse_hierarchy_forest(data)
     }
 
     /// A whole task organisation. The read and every hierarchy write
     /// answer with this shape — the server re-reads the tree and sends it
     /// rather than echoing the one node that changed, so one parser serves
-    /// the read and all the writes.
-    fn parse_hierarchy_forest(v: &serde_json::Value) -> Vec<HierarchyNode> {
-        v.as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Self::parse_hierarchy_node)
-            .collect()
+    /// the read and all the writes. A node without an id is an error:
+    /// a silently dropped branch is a tree that lies about its shape.
+    fn parse_hierarchy_forest(data: serde_json::Value) -> Result<Vec<HierarchyNode>, BackendError> {
+        let rows: Vec<HierarchyNodeWire> = crate::backend::decode(data)?;
+        Ok(rows.into_iter().map(HierarchyNodeWire::into_node).collect())
     }
 
-    /// One forest node, children recursive. A missing id drops the
-    /// node (unrenderable); everything else defaults — the tree
-    /// draws what the server sent, never refuses a page for one row.
-    fn parse_hierarchy_node(v: &serde_json::Value) -> Option<HierarchyNode> {
-        Some(HierarchyNode {
-            id: v["id"].as_i64()?,
-            unit_hierarchy_id: v["id_unit_hierarchy"].as_i64(),
-            echelon_name: v["echelon_name"].as_str().unwrap_or("").to_string(),
-            echelon_rank: v["echelon_rank"].as_i64().unwrap_or(0),
-            parent_id: v["parent_id"].as_i64(),
-            name: v["name"].as_str().unwrap_or("").to_string(),
-            icon: v["icon"].as_str().unwrap_or("").to_string(),
-            note: v["note"].as_str().unwrap_or("").to_string(),
-            commander_id: v["id_commander"].as_i64(),
-            children: v["children"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Self::parse_hierarchy_node)
-                .collect(),
-        })
+    /// One forest node, children recursive. No echelon id, no commander,
+    /// no note — all ordinary absences. Only the node's own id is required.
+    fn parse_hierarchy_node(data: serde_json::Value) -> Result<HierarchyNode, BackendError> {
+        let wire: HierarchyNodeWire = crate::backend::decode(data)?;
+        Ok(wire.into_node())
     }
 
     /// Closure judgements (assessment ticket): the exercise's marks,
@@ -2524,24 +2289,16 @@ impl MinosMaster {
             path += &format!("&id_personnel={p}");
         }
         let data = self.get(token, &path)?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|j| {
-                Some(Judgement {
-                    id: j["id"].as_i64()?,
-                    personnel_id: j["personnel"]["id"].as_i64().unwrap_or(0),
-                    personnel_name: j["personnel"]["name"].as_str().unwrap_or("").to_string(),
-                    judge_id: j["judge"]["id"].as_i64().unwrap_or(0),
-                    judge_name: j["judge"]["name"].as_str().unwrap_or("").to_string(),
-                    cited_unit: j["action"]["unit_name"].as_str().map(|s| s.to_string()),
-                    assumed_at: j["assumed_at"].as_str().unwrap_or("").to_string(),
-                    score: j["score"].as_str().unwrap_or("").to_string(),
-                    created_at: j["created_at"].as_str().unwrap_or("").to_string(),
-                })
-            })
+        Self::parse_judgements(data)
+    }
+
+    /// A judgement list. Every row needs its id, subject, and judge;
+    /// the citation and display text may be absent.
+    fn parse_judgements(data: serde_json::Value) -> Result<Vec<Judgement>, BackendError> {
+        let rows: Vec<JudgementWire> = crate::backend::decode(data)?;
+        Ok(rows
+            .into_iter()
+            .map(JudgementWire::into_judgement)
             .collect())
     }
 
@@ -2561,17 +2318,14 @@ impl MinosMaster {
             "score": score,
         });
         let data = self.post(token, &format!("/games/{game_id}/judgements"), body)?;
-        Ok(Judgement {
-            id: data["id"].as_i64().unwrap_or(0),
-            personnel_id: data["personnel"]["id"].as_i64().unwrap_or(personnel_id),
-            personnel_name: data["personnel"]["name"].as_str().unwrap_or("").to_string(),
-            judge_id: data["judge"]["id"].as_i64().unwrap_or(0),
-            judge_name: data["judge"]["name"].as_str().unwrap_or("").to_string(),
-            cited_unit: data["action"]["unit_name"].as_str().map(|s| s.to_string()),
-            assumed_at: data["assumed_at"].as_str().unwrap_or("").to_string(),
-            score: data["score"].as_str().unwrap_or("").to_string(),
-            created_at: data["created_at"].as_str().unwrap_or("").to_string(),
-        })
+        Self::parse_judgement(data)
+    }
+
+    /// One judgement answer: the subject and the judge are identities,
+    /// so both are required; a citation and the display text may be absent.
+    fn parse_judgement(data: serde_json::Value) -> Result<Judgement, BackendError> {
+        let wire: JudgementWire = crate::backend::decode(data)?;
+        Ok(wire.into_judgement())
     }
 
     /// Record the caller's read receipt (#99): addressed messages only
@@ -2587,8 +2341,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/messages/{message_id}/read"),
         )?;
-        Self::parse_inbox(&data)
-            .ok_or_else(|| BackendError::Other("read answer without a message".to_string()))
+        Self::parse_inbox(data)
     }
 
     /// Identities staff may send as (#99): per-game scenario roles.
@@ -2616,60 +2369,17 @@ impl MinosMaster {
             None => format!("/games/{game_id}/messages/addressing"),
         };
         let data = self.get(token, &path)?;
-        Ok(Self::parse_addressing(&data))
+        Self::parse_addressing(data)
     }
 
-    /// Parse the addressing answer. Every field is read through `get`/`as_*`
-    /// with a default, because a server answer is data and data that does not
-    /// fit the shape is missing, never fatal (ADR-0022's crash).
-    fn parse_addressing(v: &serde_json::Value) -> MsgAddressing {
-        MsgAddressing {
-            origin: Self::addressing_post(&v["origin"]),
-            addressees: v["addressees"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Self::addressing_person)
-                .collect(),
-            blocked: v["blocked"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .map(|b| MsgBlockedPost {
-                    post: Self::addressing_post(&b["post"]),
-                    reason: b["reason"].as_str().unwrap_or("").to_string(),
-                    detail: b["detail"].as_str().unwrap_or("").to_string(),
-                })
-                .collect(),
-        }
-    }
-
-    fn addressing_post(v: &serde_json::Value) -> Option<MsgPost> {
-        if !v.is_object() {
-            return None;
-        }
-        Some(MsgPost {
-            kind: v["kind"].as_str().unwrap_or("").to_string(),
-            id: v["id"].as_i64()?,
-            name: v["name"].as_str().unwrap_or("").to_string(),
-        })
-    }
-
-    fn addressing_person(v: &serde_json::Value) -> Option<MsgAddressee> {
-        Some(MsgAddressee {
-            user_id: v["id_user"].as_i64()?,
-            call_sign: v["call_sign"].as_str().unwrap_or("").to_string(),
-            post: Self::addressing_post(&v["post"]),
-            required_cc: v["required_cc"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Self::addressing_person)
-                .collect(),
-        })
+    /// Parse the addressing answer into its typed wire shape.
+    ///
+    /// The chain's required copies and the blocked list are required, while
+    /// `required_cc` is optional on a co-addressee. A response missing either
+    /// required list now fails the read instead of becoming a reachable chain
+    /// with no breaks, which is the one answer that must never be invented.
+    fn parse_addressing(data: serde_json::Value) -> Result<MsgAddressing, BackendError> {
+        crate::backend::decode(data)
     }
 
     pub fn scenario_roles(
@@ -2678,18 +2388,14 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<Vec<ScenarioRole>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/scenario-roles"))?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                Some(ScenarioRole {
-                    id: r["id"].as_i64()?,
-                    name: r["name"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect())
+        Self::parse_scenario_roles(data)
+    }
+
+    /// A role list. A role's id and name are both identities — the id
+    /// is sent and the name is shown — so neither defaults away.
+    fn parse_scenario_roles(data: serde_json::Value) -> Result<Vec<ScenarioRole>, BackendError> {
+        let rows: Vec<ScenarioRoleWire> = crate::backend::decode(data)?;
+        Ok(rows.into_iter().map(ScenarioRoleWire::into_role).collect())
     }
 
     /// Author a scenario role (#99): Game-Master authority, refused
@@ -2705,10 +2411,13 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenario-roles"),
             serde_json::json!({ "name": name }),
         )?;
-        Ok(ScenarioRole {
-            id: data["id"].as_i64().unwrap_or(0),
-            name: data["name"].as_str().unwrap_or(name).to_string(),
-        })
+        Self::parse_scenario_role(data)
+    }
+
+    /// One scenario-role answer, created or read.
+    fn parse_scenario_role(data: serde_json::Value) -> Result<ScenarioRole, BackendError> {
+        let wire: ScenarioRoleWire = crate::backend::decode(data)?;
+        Ok(wire.into_role())
     }
 
     // -----------------------------------------------------------------------
@@ -2728,17 +2437,7 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<GameReadinessView, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/readiness"))?;
-        Ok(GameReadinessView {
-            can_execute: data["can_execute"].as_bool().unwrap_or(false),
-            blockers: data["blockers"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|b| b.as_str().map(|s| s.to_string()))
-                .collect(),
-            fast: data["fast"].as_bool().unwrap_or(false),
-        })
+        crate::backend::decode(data)
     }
 
     // NOT the same thing as `scenario_roles` above. Those are the identities a
@@ -2761,7 +2460,7 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<Vec<GameScenario>, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/scenarios"))?;
-        Ok(Self::parse_scenarios(&data, game_id))
+        Self::parse_scenarios(data, game_id)
     }
 
     /// One scenario with its steps.
@@ -2772,7 +2471,7 @@ impl MinosMaster {
         scenario_id: i64,
     ) -> Result<GameScenario, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/scenarios/{scenario_id}"))?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Add a scenario to the book's end.
@@ -2791,7 +2490,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios"),
             serde_json::json!({ "title": title, "description": description }),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Rename a scenario or edit its description. Absent fields leave alone.
@@ -2815,7 +2514,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/{scenario_id}"),
             serde_json::Value::Object(body),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Put the book's scenarios in a new order: a whole-list PUT of every
@@ -2831,7 +2530,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/order"),
             serde_json::json!({ "scenario_ids": scenario_ids }),
         )?;
-        Ok(Self::parse_scenarios(&data, game_id))
+        Self::parse_scenarios(data, game_id)
     }
 
     /// Add a step to the end of a scenario.
@@ -2857,7 +2556,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps"),
             serde_json::Value::Object(body),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Edit one step. Absent fields leave alone, so CLEARING a window means
@@ -2899,7 +2598,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}"),
             serde_json::Value::Object(body),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Take a step out. Answers with the scenario that remains; positions are
@@ -2915,7 +2614,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}"),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Add a command to a step: one instruction to one audience.
@@ -2937,7 +2636,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/substeps"),
             serde_json::json!({ "content": content }),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Rewrite one saved command's text. The body carries `content` alone;
@@ -2958,7 +2657,7 @@ impl MinosMaster {
             ),
             serde_json::json!({ "content": content }),
         )?;
-        Self::parse_scenario(&data, game_id)
+        Self::parse_scenario(data, game_id)
     }
 
     /// Replace a sub-step's whole audience: the exercise's hulls, nothing
@@ -2988,7 +2687,7 @@ impl MinosMaster {
             ),
             serde_json::json!({ "related": refs }),
         )?;
-        Ok(Self::parse_step_related(&data))
+        Self::parse_step_related(data)
     }
 
     /// A sub-step's audience, resolved — the same shape a step's related read
@@ -3007,7 +2706,7 @@ impl MinosMaster {
                 "/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/substeps/{substep_id}/related"
             ),
         )?;
-        Ok(Self::parse_step_related(&data))
+        Self::parse_step_related(data)
     }
 
     /// Read whether a step may start, and who is holding it back. Readable
@@ -3026,7 +2725,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/readiness"),
         )?;
-        Ok(Self::parse_step_readiness(&data))
+        Self::parse_step_readiness(data)
     }
 
     /// Start a step. No body: everything play needs is in the path, and the
@@ -3083,7 +2782,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/rewind"),
         )?;
-        Ok(Self::parse_step_rewind(&data))
+        Self::parse_step_rewind(data)
     }
 
     fn step_run_command(
@@ -3098,7 +2797,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/{verb}"),
         )?;
-        Self::parse_step_run(&data)
+        Self::parse_step_run(data)
     }
 
     /// Read a step's related list: the posts it names plus the personnel
@@ -3114,7 +2813,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/related"),
         )?;
-        Ok(Self::parse_step_related(&data))
+        Self::parse_step_related(data)
     }
 
     /// Replace a step's whole related list: hulls of the exercise and
@@ -3141,39 +2840,17 @@ impl MinosMaster {
             &format!("/games/{game_id}/scenarios/{scenario_id}/steps/{step_id}/related"),
             serde_json::json!({ "related": refs }),
         )?;
-        Ok(Self::parse_step_related(&data))
+        Self::parse_step_related(data)
     }
 
     /// A step's related list, resolved: posts with server-resolved names
     /// plus the personnel they oblige.
-    fn parse_step_related(v: &serde_json::Value) -> StepRelated {
-        StepRelated {
-            posts: v["related"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|r| {
-                    Some(RelatedPost {
-                        kind: r["kind"].as_str().unwrap_or("").to_string(),
-                        id: r["id"].as_i64()?,
-                        name: r["name"].as_str().unwrap_or("").to_string(),
-                    })
-                })
-                .collect(),
-            personnel: v["personnel"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|p| {
-                    Some(RelatedPerson {
-                        user_id: p["id_user"].as_i64()?,
-                        call_sign: p["call_sign"].as_str().unwrap_or("").to_string(),
-                    })
-                })
-                .collect(),
-        }
+    fn parse_step_related(data: serde_json::Value) -> Result<StepRelated, BackendError> {
+        let wire: StepRelatedWire = crate::backend::decode(data)?;
+        Ok(StepRelated {
+            posts: wire.related,
+            personnel: wire.personnel,
+        })
     }
 
     /// Declare ready for one step: the participant's own write, and the
@@ -3221,11 +2898,10 @@ impl MinosMaster {
     /// Paged like every list: a detached mission is cheap to hold and a
     /// client that stopped at the first page would silently lose the rest.
     pub fn scenario_missions(&self, token: &str) -> Result<Vec<ScenarioMission>, BackendError> {
-        Ok(self
-            .paged(token, "/scenario-missions")?
-            .iter()
-            .filter_map(|m| Self::parse_mission(m).ok())
-            .collect())
+        self.paged(token, "/scenario-missions")?
+            .into_iter()
+            .map(Self::parse_mission)
+            .collect()
     }
 
     /// One Saved Scenario, with its steps, sub-steps and audiences.
@@ -3235,7 +2911,7 @@ impl MinosMaster {
         mission_id: i64,
     ) -> Result<ScenarioMission, BackendError> {
         let data = self.get(token, &format!("/scenario-missions/{mission_id}"))?;
-        Self::parse_mission(&data)
+        Self::parse_mission(data)
     }
 
     /// Create a Saved Scenario. `code` is omitted: the server normalises it to
@@ -3253,7 +2929,7 @@ impl MinosMaster {
             "/scenario-missions",
             serde_json::json!({ "title": title, "description": description }),
         )?;
-        Self::parse_mission(&data)
+        Self::parse_mission(data)
     }
 
     /// Append a step to a Saved Scenario. Append only — the caller does not
@@ -3285,7 +2961,7 @@ impl MinosMaster {
             &format!("/scenario-missions/{mission_id}/steps"),
             serde_json::Value::Object(body),
         )?;
-        Self::parse_mission(&data)
+        Self::parse_mission(data)
     }
 
     /// Append a command to a step of a Saved Scenario. A `beat` refuses this
@@ -3302,7 +2978,7 @@ impl MinosMaster {
             &format!("/scenario-missions/{mission_id}/steps/{step_id}/substeps"),
             serde_json::json!({ "content": content }),
         )?;
-        Self::parse_mission(&data)
+        Self::parse_mission(data)
     }
 
     /// Replace a command's audience in a Saved Scenario: REGISTER hull ids
@@ -3324,7 +3000,7 @@ impl MinosMaster {
             ),
             serde_json::json!({ "units": units }),
         )?;
-        Ok(Self::parse_related_hulls(&data))
+        Self::parse_related_hulls(data)
     }
 
     /// Remove a step from a Saved Scenario. Positions are not renumbered, so a
@@ -3340,7 +3016,7 @@ impl MinosMaster {
             token,
             &format!("/scenario-missions/{mission_id}/steps/{step_id}"),
         )?;
-        Self::parse_mission(&data)
+        Self::parse_mission(data)
     }
 
     /// A command's audience in a Saved Scenario, as register hulls.
@@ -3357,7 +3033,7 @@ impl MinosMaster {
                 "/scenario-missions/{mission_id}/steps/{step_id}/substeps/{substep_id}/related"
             ),
         )?;
-        Ok(Self::parse_related_hulls(&data))
+        Self::parse_related_hulls(data)
     }
 
     /// One Saved Scenario, steps nested.
@@ -3372,81 +3048,16 @@ impl MinosMaster {
     /// array's own order is not a promise, and the number the operator reads
     /// (`01`, `02`) is the position — a list drawn in array order could number
     /// the same book two ways.
-    fn parse_mission(v: &serde_json::Value) -> Result<ScenarioMission, BackendError> {
-        let id = v["id"]
-            .as_i64()
-            .ok_or_else(|| BackendError::Other("mission answer without an id".to_string()))?;
-        let mut steps: Vec<MissionStep> = v["steps"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Self::parse_mission_step)
-            .collect();
-        steps.sort_by_key(|s| s.position);
-        Ok(ScenarioMission {
-            id,
-            code: v["code"].as_str().unwrap_or("").to_string(),
-            title: v["title"].as_str().unwrap_or("").to_string(),
-            description: v["description"].as_str().unwrap_or("").to_string(),
-            play_count: v["play_count"].as_i64().unwrap_or(0),
-            // The documented mission carries no date of its own; the landing's
-            // row still needs one, so it is read when the server sends it and
-            // otherwise falls back to the newest step (see `date_stamp`).
-            updated_at: v["updated_at"].as_str().map(|s| s.to_string()),
-            steps,
-        })
-    }
-
-    fn parse_mission_step(v: &serde_json::Value) -> Option<MissionStep> {
-        let mut substeps: Vec<MissionSubstep> = v["substeps"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(Self::parse_mission_substep)
-            .collect();
-        substeps.sort_by_key(|s| s.position);
-        Some(MissionStep {
-            id: v["id"].as_i64()?,
-            position: v["position"].as_i64().unwrap_or(0),
-            kind: v["kind"].as_str().unwrap_or("").to_string(),
-            content: v["content"].as_str().unwrap_or("").to_string(),
-            start_hour: v["start_hour"].as_str().map(|s| s.to_string()),
-            end_hour: v["end_hour"].as_str().map(|s| s.to_string()),
-            updated_at: v["updated_at"].as_str().map(|s| s.to_string()),
-            substeps,
-        })
-    }
-
-    fn parse_mission_substep(v: &serde_json::Value) -> Option<MissionSubstep> {
-        Some(MissionSubstep {
-            id: v["id"].as_i64()?,
-            position: v["position"].as_i64().unwrap_or(0),
-            content: v["content"].as_str().unwrap_or("").to_string(),
-            units: Self::parse_related_hulls(v)
-                .into_iter()
-                .map(|h| h.unit_id)
-                .collect(),
-        })
+    fn parse_mission(data: serde_json::Value) -> Result<ScenarioMission, BackendError> {
+        let wire: ScenarioMissionWire = crate::backend::decode(data)?;
+        Ok(wire.into_mission())
     }
 
     /// A `related` list of hulls, as the template ladder states it:
     /// `{id_unit, unit_name, hull_number}` — REGISTER ids.
-    fn parse_related_hulls(v: &serde_json::Value) -> Vec<RelatedHull> {
-        v["related"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|r| {
-                Some(RelatedHull {
-                    unit_id: r["id_unit"].as_i64()?,
-                    name: r["unit_name"].as_str().unwrap_or("").to_string(),
-                    hull_number: r["hull_number"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect()
+    fn parse_related_hulls(data: serde_json::Value) -> Result<Vec<RelatedHull>, BackendError> {
+        let wire: RelatedListWire = crate::backend::decode(data)?;
+        Ok(wire.related)
     }
 
     /// Where the exercise is, and what the caller is being asked to
@@ -3461,197 +3072,44 @@ impl MinosMaster {
         game_id: i64,
     ) -> Result<CurrentStepView, BackendError> {
         let data = self.get(token, &format!("/games/{game_id}/current-step"))?;
-        Ok(Self::parse_current_step(&data))
+        Self::parse_current_step(data)
     }
 
     /// The `current-step` answer, parsed. Absent halves stay absent —
     /// a missing `asking` means no step asks this caller, never an
     /// empty step to render.
-    fn parse_current_step(v: &serde_json::Value) -> CurrentStepView {
-        fn parse_half(v: &serde_json::Value) -> Option<(CurrentStepScenario, CurrentStepStep)> {
-            // Every field is READ through `get`, never indexed.
-            //
-            // A step with no window has no `window_end_at` key AT ALL —
-            // the key is absent, not null — and `v["key"]` PANICS on an
-            // absent key. That killed the console on a step whose window
-            // had not been set (2026-10-21, game 72's "Audit beat"): the
-            // session read died before the window opened, and the console
-            // showed nothing at all. A server answer is DATA, and data
-            // that does not fit the shape is missing, never fatal.
-            let sc = v.get("scenario")?.as_object()?;
-            let st = v.get("step")?.as_object()?;
-            Some((
-                CurrentStepScenario {
-                    id: sc.get("id").and_then(|i| i.as_i64()).unwrap_or(0),
-                    title: sc
-                        .get("title")
-                        .and_then(|t| t.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                },
-                CurrentStepStep {
-                    id: st.get("id").and_then(|i| i.as_i64()).unwrap_or(0),
-                    kind: st
-                        .get("kind")
-                        .and_then(|k| k.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    content: st
-                        .get("content")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    window_end_at: st
-                        .get("window_end_at")
-                        .and_then(|w| w.as_str())
-                        .map(|s| s.to_string()),
-                    // THE CALLER'S OWN COMMANDS, on both halves. An absent
-                    // list is the ordinary answer — a beat asks nobody, and
-                    // an orders step that does not concern this seat carries
-                    // nothing — so it is an empty vector rather than a
-                    // failure.
-                    substeps: st
-                        .get("substeps")
-                        .and_then(|s| s.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|sub| {
-                                    let via = sub.get("via")?;
-                                    Some(CurrentStepSubstep {
-                                        id: sub
-                                            .get("id")
-                                            .and_then(|i| i.as_i64())
-                                            .unwrap_or(0),
-                                        content: sub
-                                            .get("content")
-                                            .and_then(|c| c.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        via_kind: via
-                                            .get("kind")
-                                            .and_then(|k| k.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                        via_id: via
-                                            .get("id")
-                                            .and_then(|i| i.as_i64())
-                                            .unwrap_or(0),
-                                        via_name: via
-                                            .get("name")
-                                            .and_then(|n| n.as_str())
-                                            .unwrap_or("")
-                                            .to_string(),
-                                    })
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                },
-            ))
-        }
-        let current = v.get("current").and_then(|c| {
-            let (scenario, step) = parse_half(c)?;
-            let run = c.get("run")?;
-            Some(CurrentStepPlaying {
-                scenario,
-                step,
-                state: run["state"].as_str().unwrap_or("").to_string(),
-                assumed_start: run["assumed_start"].as_str().map(|s| s.to_string()),
-            })
-        });
-        let asking = v.get("asking").and_then(|a| {
-            let (scenario, step) = parse_half(a)?;
-            let you = a.get("you")?;
-            Some(CurrentStepAsking {
-                scenario,
-                step,
-                required: a["required"].as_i64().unwrap_or(0),
-                outstanding: a["outstanding"].as_i64().unwrap_or(0),
-                you_ready: you["ready"].as_bool().unwrap_or(false),
-                you_via_kind: you["via"]["kind"].as_str().unwrap_or("").to_string(),
-                you_via_id: you["via"]["id"].as_i64().unwrap_or(0),
-                you_via_name: you["via"]["name"].as_str().unwrap_or("").to_string(),
-            })
-        });
-        CurrentStepView {
-            assumed_time: v
-                .get("assumed_time")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string()),
-            current,
-            asking,
-        }
+    fn parse_current_step(data: serde_json::Value) -> Result<CurrentStepView, BackendError> {
+        let wire: CurrentStepViewWire = crate::backend::decode(data)?;
+        Ok(wire.into_view())
     }
 
     /// One step run, as the control answers it.
-    fn parse_step_run(v: &serde_json::Value) -> Result<GameStepRun, BackendError> {
-        let id = v["id"]
-            .as_i64()
-            .ok_or_else(|| BackendError::Other("step run answer without an id".to_string()))?;
-        Ok(GameStepRun {
-            id,
-            scenario_id: v["id_scenario"].as_i64().unwrap_or(0),
-            step_id: v["id_step"].as_i64().unwrap_or(0),
-            epoch: v["epoch"].as_i64().unwrap_or(0),
-            state: v["state"].as_str().unwrap_or("").to_string(),
-            assumed_start: v["assumed_start"].as_str().map(|s| s.to_string()),
-            assumed_end: v["assumed_end"].as_str().map(|s| s.to_string()),
-            outstanding_at_start: v["outstanding_at_start"].as_i64().unwrap_or(0),
-            overrode_readiness: v["overrode_readiness"].as_bool().unwrap_or(false),
-        })
+    fn parse_step_run(data: serde_json::Value) -> Result<GameStepRun, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// A rewind's answer: what it cost and changed, flat so the client
     /// renders one sentence from it.
-    fn parse_step_rewind(v: &serde_json::Value) -> StepRewind {
-        StepRewind {
-            step_id: v["step"].as_i64().unwrap_or(0),
-            run_id: v["run"].as_i64().unwrap_or(0),
-            abandoned_attempt: v["abandoned_attempt"].as_i64().unwrap_or(0),
-            attempt: v["attempt"].as_i64().unwrap_or(0),
-            erased_orders: v["erased_orders"].as_i64().unwrap_or(0),
-            erased_reports: v["erased_reports"].as_i64().unwrap_or(0),
-            erased_telegrams: v["erased_telegrams"].as_i64().unwrap_or(0),
-            erased_judgements: v["erased_judgements"].as_i64().unwrap_or(0),
-            erased_steps: v["erased_steps"].as_i64().unwrap_or(0),
-        }
+    fn parse_step_rewind(data: serde_json::Value) -> Result<StepRewind, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// B4's answer: whether the step may start, and who holds it back.
-    fn parse_step_readiness(v: &serde_json::Value) -> StepReadiness {
-        StepReadiness {
-            may_start: v["may_start"].as_bool().unwrap_or(false),
-            reason: v["reason"].as_str().unwrap_or("").to_string(),
-            related: v["related"].as_i64().unwrap_or(0),
-            required: v["required"].as_i64().unwrap_or(0),
-            ready: v["ready"].as_i64().unwrap_or(0),
-            outstanding: v["outstanding"].as_i64().unwrap_or(0),
-            excluded: v["excluded"].as_i64().unwrap_or(0),
-            personnel: v["personnel"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|p| {
-                    Some(StepReadinessPerson {
-                        user_id: p["id_user"].as_i64()?,
-                        call_sign: p["call_sign"].as_str().unwrap_or("").to_string(),
-                        ready: p["is_ready"].as_bool().unwrap_or(false),
-                        asked: p["asked"].as_bool().unwrap_or(false),
-                    })
-                })
-                .collect(),
-        }
+    fn parse_step_readiness(data: serde_json::Value) -> Result<StepReadiness, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// The book, from either envelope shape.
-    fn parse_scenarios(v: &serde_json::Value, game_id: i64) -> Vec<GameScenario> {
-        v.as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| Self::parse_scenario(s, game_id).ok())
-            .collect()
+    fn parse_scenarios(
+        data: serde_json::Value,
+        game_id: i64,
+    ) -> Result<Vec<GameScenario>, BackendError> {
+        let wire: ScenarioBookWire = crate::backend::decode(data)?;
+        Ok(wire
+            .into_rows()
+            .into_iter()
+            .map(|scenario| scenario.into_scenario(game_id))
+            .collect())
     }
 
     /// One scenario, steps nested.
@@ -3661,215 +3119,89 @@ impl MinosMaster {
     /// omitting it would leave the author looking at an empty list with no
     /// idea why.
     fn parse_scenario(
-        v: &serde_json::Value,
+        data: serde_json::Value,
         fallback_game: i64,
     ) -> Result<GameScenario, BackendError> {
-        let id = v["id"]
-            .as_i64()
-            .ok_or_else(|| BackendError::Other("scenario answer without an id".to_string()))?;
-        Ok(GameScenario {
-            id,
-            game_id: v["id_game"].as_i64().unwrap_or(fallback_game),
-            position: v["position"].as_i64().unwrap_or(0),
-            title: v["title"].as_str().unwrap_or("").to_string(),
-            description: v["description"].as_str().unwrap_or("").to_string(),
-            steps: v["steps"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|step| Self::parse_scenario_step(step, id))
-                .collect(),
-        })
+        let wire: GameScenarioWire = crate::backend::decode(data)?;
+        Ok(wire.into_scenario(fallback_game))
     }
 
-    /// One nested command of a game's step. A command with no id is dropped
-    /// for the reason a step with no id is: the composer's verbs address it by
-    /// id, and a row nobody can address is a row whose buttons all fail.
-    fn parse_scenario_substep(v: &serde_json::Value) -> Option<GameScenarioSubstep> {
-        Some(GameScenarioSubstep {
-            id: v["id"].as_i64()?,
-            position: v["position"].as_i64().unwrap_or(0),
-            content: v["content"].as_str().unwrap_or("").to_string(),
-        })
-    }
-
-    /// One nested step.
+    /// One message as the inbox draws it (#99).
     ///
-    /// `scenario_id` comes from the PARENT, not from the step's own payload.
-    /// The step is nested inside its scenario, so the parent already knows,
-    /// and reading it from the child meant a step was silently dropped for
-    /// omitting a field it did not need — which is how a response that is
-    /// perfectly valid apart from that omission loses a row from the
-    /// composer's list with nothing on screen to explain it.
-    fn parse_scenario_step(
-        v: &serde_json::Value,
-        parent_scenario_id: i64,
-    ) -> Option<GameScenarioStep> {
-        Some(GameScenarioStep {
-            id: v["id"].as_i64()?,
-            scenario_id: parent_scenario_id,
-            position: v["position"].as_i64().unwrap_or(0),
-            kind: v["kind"].as_str().unwrap_or("").to_string(),
-            substeps: v["substeps"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(Self::parse_scenario_substep)
-                .collect(),
-            // Content may legitimately be empty: a plan is authored while it
-            // is being written, and the backend says so explicitly rather
-            // than requiring a placeholder.
-            content: v["content"].as_str().unwrap_or("").to_string(),
-            // The window rides as authored `HHMM` strings. The derived
-            // assumed-clock instants are recomputed by the server on every
-            // clock write, so carrying them would show a stale reading.
-            start_hour: v["start_hour"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string()),
-            end_hour: v["end_hour"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string()),
-        })
-    }
-
-    /// One message as the inbox draws it (#99): the drawable subset of
-    /// the response. `sender` is the assumed identity where one was
-    /// claimed, else the real author where entitled, else unknown —
-    /// the server omits (never blanks) what the caller may not see, so
-    /// the island renders assumed identity alone there by construction.
-    ///
-    /// **Everything the server publishes is read.** The projection that
-    /// used to keep six fields is what made the classification, the
-    /// border colour, the degree, the receipt and the reply link
-    /// invisible to the console.
-    fn parse_inbox(v: &serde_json::Value) -> Option<InboxMsg> {
-        Some(InboxMsg {
-            id: v["id"].as_i64()?,
-            game_id: v["id_game"].as_i64().unwrap_or(0),
-            kind: v["kind"].as_str().unwrap_or("").to_string(),
-            class_code: v["classification"]["code"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            class_label: v["classification"]["label"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            border_color: v["classification"]["border_color"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            sender: v["sender"]["assumed_role"]["name"]
-                .as_str()
-                .map(|s| s.to_string())
-                .or_else(|| {
-                    v["sender"]["author"]["name"]
-                        .as_str()
-                        .map(|s| s.to_string())
-                })
-                .unwrap_or_else(|| "unknown sender".to_string()),
-            assumed_role_id: v["sender"]["assumed_role"]["id"].as_i64(),
-            author_id: v["sender"]["author"]["id"].as_i64(),
-            author_name: v["sender"]["author"]["name"]
-                .as_str()
-                .map(|s| s.to_string()),
-            broadcast: v["broadcast"].as_bool().unwrap_or(false),
-            content: v["content"].as_str().unwrap_or("").to_string(),
-            callsign: v["callsign"].as_str().unwrap_or("").to_string(),
-            sending_note: v["sending_note"].as_str().unwrap_or("").to_string(),
-            group_name: v["group_name"].as_str().unwrap_or("").to_string(),
-            per: v["per"].as_str().unwrap_or("").to_string(),
-            registration_number: v["registration_number"].as_str().unwrap_or("").to_string(),
-            degree_id: v["degree"]["id"].as_i64(),
-            degree_name: v["degree"]["name"].as_str().unwrap_or("").to_string(),
-            reply_to: v["id_reply_to"].as_i64(),
-            assumed_at: v["assumed_at"].as_str().unwrap_or("").to_string(),
-            created_at: v["created_at"].as_str().unwrap_or("").to_string(),
-            sender_deleted_at: v["sender_deleted_at"].as_str().map(|s| s.to_string()),
-            recipients: v["recipients"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|r| {
-                    Some(MsgRecipient {
-                        user_id: r["id_user"].as_i64()?,
-                        kind: r["kind"].as_str().unwrap_or("").to_string(),
-                        read_at: r["read_at"].as_str().map(|s| s.to_string()),
-                        deleted: r["deleted"].as_bool().unwrap_or(false),
-                        deleted_at: r["deleted_at"].as_str().map(|s| s.to_string()),
-                    })
-                })
-                .collect(),
-        })
+    /// `sender` is the assumed identity where one was claimed, else the real
+    /// author where entitled, else unknown. The server omits what the caller
+    /// may not see, so the fallback is part of the wire conversion.
+    fn parse_inbox(data: serde_json::Value) -> Result<InboxMsg, BackendError> {
+        let wire: InboxMsgWire = crate::backend::decode(data)?;
+        Ok(wire.into_message())
     }
 
     /// One placement row of the setup view.
-    fn parse_placements(v: &serde_json::Value) -> PlacementList {
-        let placements: Vec<GamePlacement> = v["placements"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|p| {
-                Some(GamePlacement {
-                    unit_id: p["id_unit"].as_i64()?,
-                    latitude: p["latitude"].as_f64().unwrap_or(0.0),
-                    longitude: p["longitude"].as_f64().unwrap_or(0.0),
-                })
-            })
-            .collect();
-        PlacementList {
-            placed: v["placed"]
-                .as_u64()
-                .map(|n| n as usize)
-                .unwrap_or(placements.len()),
-            unplaced: v["unplaced"].as_i64().unwrap_or(0),
-            ready: v["ready"].as_bool().unwrap_or(false),
-            placements,
-        }
+    fn parse_placements(
+        data: serde_json::Value,
+    ) -> Result<PlacementList, BackendError> {
+        crate::backend::decode(data)
     }
 
     /// The join/readiness answer pair: the game entered plus the
-    /// caller's own row. A missing game is a decode error, never an
-    /// empty default the UI could mistake for a room.
-    fn parse_join(v: &serde_json::Value) -> Result<JoinResult, BackendError> {
-        let game_id = v["game"]["id"]
-            .as_i64()
-            .ok_or_else(|| BackendError::Other("join answer without a game".to_string()))?;
-        let user_id = v["participant"]["id_user"]
-            .as_i64()
-            .ok_or_else(|| BackendError::Other("join answer without a participant".to_string()))?;
-        Ok(JoinResult {
-            game_id,
-            game_name: v["game"]["name"].as_str().unwrap_or("").to_string(),
-            game_state: v["game"]["state"].as_str().unwrap_or("").to_string(),
-            user_id,
-            user_name: v["participant"]["user_name"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            call_sign: v["participant"]["call_sign"]
-                .as_str()
-                .or_else(|| v["participant"]["callsign"].as_str())
-                .unwrap_or("")
-                .to_string(),
-            role_id: v["participant"]["id_game_role"].as_i64().unwrap_or(0),
-            role_name: v["participant"]["role_name"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            judge: v["participant"]["is_judge_side"].as_bool().unwrap_or(false),
-            ready: v["participant"]["is_ready"].as_bool().unwrap_or(false),
-            // The caller's own pieces (empty, never null by
-            // contract): the only order authority a participant who
-            // can never read the staff unit list will ever see.
-            commanded_units: Self::parse_units(&v["commanded_units"]),
-        })
+    /// caller's own row. A missing game or participant is a decode
+    /// error, never an empty default the UI could mistake for a room.
+    fn parse_join(data: serde_json::Value) -> Result<JoinResult, BackendError> {
+        let wire: JoinResultWire = crate::backend::decode(data)?;
+        Ok(wire.into_result())
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MeWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct BackendUserStatusWire {
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct BackendUserWire {
+    id: i64,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    nrp: String,
+    #[serde(default)]
+    pangkat: String,
+    #[serde(default)]
+    satuan: String,
+    #[serde(default)]
+    jabatan: String,
+    #[serde(default)]
+    status: Option<BackendUserStatusWire>,
+}
+
+impl BackendUserWire {
+    fn into_user(self) -> BackendUser {
+        let (status_id, status_name) = match self.status {
+            Some(status) => (status.id, status.name),
+            None => (None, String::new()),
+        };
+        BackendUser {
+            id: self.id,
+            username: self.username,
+            name: self.name,
+            nrp: self.nrp,
+            pangkat: self.pangkat,
+            satuan: self.satuan,
+            jabatan: self.jabatan,
+            status_id,
+            status_name,
+        }
     }
 }
 
@@ -3917,6 +3249,34 @@ impl BackendUser {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct GameRowWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+impl GameRowWire {
+    fn into_row(self) -> GameRow {
+        GameRow {
+            id: self.id,
+            name: self.name,
+            state: self.state,
+            mode: self.mode,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
 /// Game summary row for the session-users game picker.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GameRow {
@@ -3945,7 +3305,7 @@ pub struct GameRow {
 /// all the way to the transition, which is where the gate refuses it. Four
 /// independent options rather than two pairs is what lets an unfinished window
 /// be written without pretending the finished half is whole.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct TimeWindow {
     /// Real-world window, RFC3339 as Minos speaks it.
     pub actual_start: Option<String>,
@@ -4178,6 +3538,62 @@ pub struct GameDetail {
     pub room_key: Option<String>,
 }
 
+/// The detail body as Minos publishes it. The window is flattened because
+/// its four clocks sit beside the game's other fields, not in a nested object.
+#[derive(serde::Deserialize)]
+struct GameDetailWire {
+    id: i64,
+    name: String,
+    mode: String,
+    state: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    purpose: String,
+    #[serde(default)]
+    target: String,
+    #[serde(default)]
+    area: String,
+    #[serde(default)]
+    map_tag: String,
+    #[serde(default)]
+    overlay_text: String,
+    #[serde(flatten)]
+    window: TimeWindow,
+    #[serde(default)]
+    pace: Option<String>,
+    #[serde(default)]
+    time_factor: f64,
+    max_echelon_rank: Option<i64>,
+    room_key: Option<String>,
+}
+
+impl GameDetailWire {
+    fn into_detail(self) -> GameDetail {
+        GameDetail {
+            id: self.id,
+            name: self.name,
+            mode: self.mode,
+            state: self.state,
+            description: self.description,
+            purpose: self.purpose,
+            target: self.target,
+            area: nonempty(self.area),
+            map_tag: nonempty(self.map_tag),
+            overlay_text: nonempty(self.overlay_text),
+            window: self.window,
+            pace: self.pace.as_deref().and_then(GamePace::parse),
+            time_factor: self.time_factor,
+            max_echelon_rank: self.max_echelon_rank,
+            room_key: self.room_key,
+        }
+    }
+}
+
+fn nonempty(value: String) -> Option<String> {
+    (!value.is_empty()).then_some(value)
+}
+
 impl GameDetail {
     /// Whether an absent `area` means WITHHELD rather than unset.
     ///
@@ -4198,8 +3614,9 @@ impl GameDetail {
 
 /// One hull's starting position on the map (C2): a Minos placement row.
 /// No unit name by contract — the pieces list owns names.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct GamePlacement {
+    #[serde(rename = "id_unit")]
     pub unit_id: i64,
     pub latitude: f64,
     pub longitude: f64,
@@ -4207,12 +3624,77 @@ pub struct GamePlacement {
 
 /// The setup view of an exercise's map (C2): placements plus the
 /// gate's placement arithmetic, straight from the server.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct PlacementList {
     pub placements: Vec<GamePlacement>,
     pub placed: usize,
     pub unplaced: i64,
     pub ready: bool,
+}
+
+/// The join answer's game half: the room entered.
+#[derive(serde::Deserialize)]
+struct JoinGameWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+}
+
+/// The join answer's participant half: the caller's own seat. The seat
+/// and its role are identities, so both ids are required; the display
+/// strings and readiness flags may be absent. The call sign arrives
+/// under either spelling, and `call_sign` wins when both appear.
+#[derive(serde::Deserialize)]
+struct JoinParticipantWire {
+    id_user: i64,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    call_sign: Option<String>,
+    #[serde(default)]
+    callsign: Option<String>,
+    id_game_role: i64,
+    #[serde(default)]
+    role_name: String,
+    #[serde(default)]
+    is_judge_side: bool,
+    #[serde(default)]
+    is_ready: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct JoinResultWire {
+    game: JoinGameWire,
+    participant: JoinParticipantWire,
+    /// The caller's own pieces (empty, never null by contract): the
+    /// only order authority a participant who can never read the staff
+    /// unit list will ever see.
+    #[serde(default)]
+    commanded_units: Vec<GameUnit>,
+}
+
+impl JoinResultWire {
+    fn into_result(self) -> JoinResult {
+        JoinResult {
+            game_id: self.game.id,
+            game_name: self.game.name,
+            game_state: self.game.state,
+            user_id: self.participant.id_user,
+            user_name: self.participant.user_name,
+            call_sign: self
+                .participant
+                .call_sign
+                .or(self.participant.callsign)
+                .unwrap_or_default(),
+            role_id: self.participant.id_game_role,
+            role_name: self.participant.role_name,
+            judge: self.participant.is_judge_side,
+            ready: self.participant.is_ready,
+            commanded_units: self.commanded_units,
+        }
+    }
 }
 
 /// The join/readiness answer pair (C2): the game entered plus the
@@ -4238,6 +3720,33 @@ pub struct JoinResult {
     pub commanded_units: Vec<GameUnit>,
 }
 
+#[derive(serde::Deserialize)]
+struct TimelineEventWire {
+    id: String,
+    #[serde(rename = "type")]
+    etype: String,
+    assumed_at: String,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+impl TimelineEventWire {
+    fn into_event(self) -> TimelineEvent {
+        TimelineEvent {
+            id: self.id,
+            etype: self.etype,
+            assumed_at: self.assumed_at,
+            data: self.data,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TimelineMetaWire {
+    has_more: bool,
+    next_cursor: Option<String>,
+}
+
 /// One Closure timeline event: id `<source>:<row>`, the type
 /// discriminator, its scenario instant, and the source-specific
 /// payload (transition move, clock change, order + fix proof,
@@ -4249,6 +3758,68 @@ pub struct TimelineEvent {
     pub etype: String,
     pub assumed_at: String,
     pub data: serde_json::Value,
+}
+
+#[derive(serde::Deserialize)]
+struct UnitImageEntryWire {
+    asset_kind: String,
+    id_unit: i64,
+    #[serde(default)]
+    name: String,
+    hull_number: Option<String>,
+    file_name: String,
+    content_type: String,
+    size_bytes: i64,
+    // Intrinsic dimensions ride the manifest so the renderer can size
+    // the asset before its bytes arrive. Validation policy belongs to
+    // the renderer, not to transport parsing.
+    width_px: Option<u32>,
+    height_px: Option<u32>,
+    // Physical measurements are part of the manifest contract when
+    // Minos publishes them; absence stays `None`, never zero.
+    loa_m: Option<f64>,
+    beam_m: Option<f64>,
+}
+
+impl UnitImageEntryWire {
+    fn into_entry(self) -> UnitImageEntry {
+        UnitImageEntry {
+            asset_kind: self.asset_kind,
+            unit_id: self.id_unit,
+            name: self.name,
+            hull_number: self.hull_number,
+            file_name: self.file_name,
+            content_type: self.content_type,
+            size_bytes: self.size_bytes,
+            width_px: self.width_px,
+            height_px: self.height_px,
+            loa_m: self.loa_m,
+            beam_m: self.beam_m,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ImageManifestWire {
+    etag: String,
+    entry_count: usize,
+    units_without_image_count: i64,
+    entries: Vec<UnitImageEntryWire>,
+}
+
+impl ImageManifestWire {
+    fn into_manifest(self) -> ImageManifest {
+        ImageManifest {
+            version: self.etag,
+            entry_count: self.entry_count,
+            units_without_image: self.units_without_image_count,
+            entries: self
+                .entries
+                .into_iter()
+                .map(UnitImageEntryWire::into_entry)
+                .collect(),
+        }
+    }
 }
 
 /// One hull picture in the manifest (images ticket): identity for
@@ -4296,6 +3867,47 @@ pub struct ImageManifest {
     pub entries: Vec<UnitImageEntry>,
 }
 
+#[derive(serde::Deserialize)]
+struct HierarchyNodeWire {
+    id: i64,
+    id_unit_hierarchy: Option<i64>,
+    #[serde(default)]
+    echelon_name: String,
+    #[serde(default)]
+    echelon_rank: i64,
+    parent_id: Option<i64>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    note: String,
+    id_commander: Option<i64>,
+    #[serde(default)]
+    children: Vec<HierarchyNodeWire>,
+}
+
+impl HierarchyNodeWire {
+    fn into_node(self) -> HierarchyNode {
+        HierarchyNode {
+            id: self.id,
+            unit_hierarchy_id: self.id_unit_hierarchy,
+            echelon_name: self.echelon_name,
+            echelon_rank: self.echelon_rank,
+            parent_id: self.parent_id,
+            name: self.name,
+            icon: self.icon,
+            note: self.note,
+            commander_id: self.id_commander,
+            children: self
+                .children
+                .into_iter()
+                .map(HierarchyNodeWire::into_node)
+                .collect(),
+        }
+    }
+}
+
 /// One node of a game's task organisation (hierarchy ticket): the
 /// tree the command centre draws, as a forest — a game may hold
 /// several trees. Children always an array, rank orders the levels.
@@ -4319,6 +3931,81 @@ pub struct HierarchyNode {
     /// group under the person who commands it.
     pub commander_id: Option<i64>,
     pub children: Vec<HierarchyNode>,
+}
+
+/// A person reference on an assessment row: the subject, the author, or
+/// the judge. The id is the identity; the name may be absent.
+#[derive(serde::Deserialize)]
+struct PersonRefWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct ReviewWire {
+    id: i64,
+    personnel: PersonRefWire,
+    author: PersonRefWire,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    revised: bool,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+}
+
+impl ReviewWire {
+    fn into_review(self) -> Review {
+        Review {
+            id: self.id,
+            personnel_id: self.personnel.id,
+            personnel_name: self.personnel.name,
+            author_id: self.author.id,
+            author_name: self.author.name,
+            body: self.body,
+            revised: self.revised,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct JudgementActionWire {
+    unit_name: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct JudgementWire {
+    id: i64,
+    personnel: PersonRefWire,
+    judge: PersonRefWire,
+    #[serde(default)]
+    assumed_at: String,
+    #[serde(default)]
+    score: String,
+    #[serde(default)]
+    created_at: String,
+    action: Option<JudgementActionWire>,
+}
+
+impl JudgementWire {
+    fn into_judgement(self) -> Judgement {
+        Judgement {
+            id: self.id,
+            personnel_id: self.personnel.id,
+            personnel_name: self.personnel.name,
+            judge_id: self.judge.id,
+            judge_name: self.judge.name,
+            cited_unit: self.action.and_then(|action| action.unit_name),
+            assumed_at: self.assumed_at,
+            score: self.score,
+            created_at: self.created_at,
+        }
+    }
 }
 
 /// One review as read back (assessment ticket): who it is about,
@@ -4607,7 +4294,7 @@ pub struct GameOrderEvent {
 /// One entry in an exercise's rate history (H2): the factor in force
 /// since `effective_from`, and why (`pause`, `resume`, `gm` …). Oldest
 /// first — the order the assumed-time integral requires.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct GameClockSegment {
     pub factor: f64,
     pub effective_from: String,
@@ -4623,7 +4310,7 @@ pub struct GameClockSegment {
 /// rate for resume. Never recompute assumed-now client-side: the
 /// integral needs every segment plus the anchor, which is three
 /// chances to disagree about what time it is in the exercise.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct GameClock {
     pub state: String,
     pub actual_start: Option<String>,
@@ -4636,19 +4323,152 @@ pub struct GameClock {
 }
 
 /// One addressee with their own receipt state (#99).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct MsgRecipient {
+    #[serde(rename = "id_user")]
     pub user_id: i64,
     /// `to` or `cc`.
+    #[serde(default)]
     pub kind: String,
     /// When this addressee first read it. `None` until the receipt is
     /// taken — and a broadcast has NO receipts at all, because the
     /// server refuses a receipt for a message nobody was addressed by.
     pub read_at: Option<String>,
     /// This addressee hid the message (the delete-for-me branch).
+    #[serde(default)]
     pub deleted: bool,
     /// When they hid it.
     pub deleted_at: Option<String>,
+}
+
+/// The marking block on a message.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ClassificationWire {
+    #[serde(default)]
+    code: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    border_color: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct SenderIdentityWire {
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InboxSenderWire {
+    assumed_role: Option<SenderIdentityWire>,
+    author: Option<SenderIdentityWire>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InboxDegreeWire {
+    id: Option<i64>,
+    #[serde(default)]
+    name: String,
+}
+
+/// One message as the wire publishes it.
+#[derive(serde::Deserialize)]
+struct InboxMsgWire {
+    id: i64,
+    id_game: Option<i64>,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    classification: ClassificationWire,
+    #[serde(default)]
+    sender: InboxSenderWire,
+    #[serde(default)]
+    broadcast: bool,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    callsign: String,
+    #[serde(default)]
+    sending_note: String,
+    #[serde(default)]
+    group_name: String,
+    #[serde(default)]
+    per: String,
+    #[serde(default)]
+    registration_number: String,
+    degree: Option<InboxDegreeWire>,
+    id_reply_to: Option<i64>,
+    #[serde(default)]
+    assumed_at: String,
+    #[serde(default)]
+    created_at: String,
+    sender_deleted_at: Option<String>,
+    #[serde(default)]
+    recipients: Vec<MsgRecipient>,
+}
+
+impl InboxMsgWire {
+    fn into_message(self) -> InboxMsg {
+        let assumed_role_id = self.sender.assumed_role.as_ref().and_then(|who| who.id);
+        let assumed_name = self
+            .sender
+            .assumed_role
+            .as_ref()
+            .map(|who| who.name.trim())
+            .filter(|name| !name.is_empty());
+        let author_name = self
+            .sender
+            .author
+            .as_ref()
+            .map(|who| who.name.trim())
+            .filter(|name| !name.is_empty());
+        let sender = assumed_name
+            .or(author_name)
+            .unwrap_or("unknown sender")
+            .to_string();
+        InboxMsg {
+            id: self.id,
+            game_id: self.id_game.unwrap_or(0),
+            kind: self.kind,
+            class_code: self.classification.code,
+            class_label: self.classification.label,
+            border_color: self.classification.border_color,
+            sender,
+            assumed_role_id,
+            author_id: self.sender.author.as_ref().and_then(|who| who.id),
+            author_name: self
+                .sender
+                .author
+                .as_ref()
+                .map(|who| who.name.clone())
+                .filter(|name| !name.trim().is_empty()),
+            broadcast: self.broadcast,
+            content: self.content,
+            callsign: self.callsign,
+            sending_note: self.sending_note,
+            group_name: self.group_name,
+            per: self.per,
+            registration_number: self.registration_number,
+            degree_id: self.degree.as_ref().and_then(|degree| degree.id),
+            degree_name: self.degree.map(|degree| degree.name).unwrap_or_default(),
+            reply_to: self.id_reply_to,
+            assumed_at: self.assumed_at,
+            created_at: self.created_at,
+            sender_deleted_at: self.sender_deleted_at,
+            recipients: self.recipients,
+        }
+    }
+}
+
+/// The materialized page counts, when the server sends them.
+#[derive(Debug, Default, serde::Deserialize)]
+struct InboxMetaWire {
+    total_records: Option<u64>,
+    total_pages: Option<u64>,
+    current_page: Option<u64>,
+    has_next_page: Option<bool>,
+    has_previous_page: Option<bool>,
 }
 
 /// One inbox message as the client draws it (#99).
@@ -4777,6 +4597,51 @@ pub struct MsgDegree {
     pub label: String,
 }
 
+#[derive(serde::Deserialize)]
+struct HelperCatalogueWire {
+    helpers: HelperGroupsWire,
+}
+
+#[derive(serde::Deserialize)]
+struct HelperGroupsWire {
+    #[serde(default)]
+    message_degrees: Vec<MsgDegreeWire>,
+}
+
+#[derive(serde::Deserialize)]
+struct MsgDegreeWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id_name: String,
+}
+
+impl MsgDegreeWire {
+    fn into_degree(self) -> MsgDegree {
+        MsgDegree {
+            id: self.id,
+            name: self.name,
+            label: self.id_name,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ScenarioRoleWire {
+    id: i64,
+    name: String,
+}
+
+impl ScenarioRoleWire {
+    fn into_role(self) -> ScenarioRole {
+        ScenarioRole {
+            id: self.id,
+            name: self.name,
+        }
+    }
+}
+
 /// One scenario-role identity staff may send as (#99).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScenarioRole {
@@ -4790,7 +4655,7 @@ pub struct ScenarioRole {
 /// independently, so `node 12` and `hull 12` are different posts and an id
 /// alone names neither. The server publishes the pair for exactly that
 /// reason (`internal/dto/game_addressing.go`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct MsgPost {
     /// `node` or `hull`.
     pub kind: String,
@@ -4804,8 +4669,9 @@ pub struct MsgPost {
 /// `required_cc` is empty for somebody adjacent to the sender, and absent on
 /// a co-addressee — the same shape carries both, which is the server's own
 /// decision (`GameAddressee`).
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct MsgAddressee {
+    #[serde(rename = "id_user")]
     pub user_id: i64,
     /// What the net calls them in THIS exercise. The identity a picker
     /// shows: two people may share a name, and only one answers to it.
@@ -4816,6 +4682,7 @@ pub struct MsgAddressee {
     pub post: Option<MsgPost>,
     /// The posts between the sender's origin and this person, outermost of
     /// each leg first. Their commanders are the CCs the send must carry.
+    #[serde(default)]
     pub required_cc: Vec<MsgAddressee>,
 }
 
@@ -4824,7 +4691,7 @@ pub struct MsgAddressee {
 /// Returned rather than dropped, because a recipient who is simply absent
 /// from a picker is indistinguishable from one who does not exist, and the
 /// reason always names the thing to fix.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct MsgBlockedPost {
     pub post: Option<MsgPost>,
     /// `uncommanded`, `detached`, `no-common-ancestor`, `unknown-post`.
@@ -4841,13 +4708,67 @@ pub struct MsgBlockedPost {
 /// refusal walk the same traversal, so a picker cannot offer somebody the
 /// send then refuses. The console therefore builds its audience from THIS
 /// and never from the roster.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, serde::Deserialize)]
 pub struct MsgAddressing {
     /// The post the message speaks from. `None` only when the read was
     /// refused, and a refusal carries its sentence elsewhere.
     pub origin: Option<MsgPost>,
     pub addressees: Vec<MsgAddressee>,
     pub blocked: Vec<MsgBlockedPost>,
+}
+
+/// One role row, as both role answers name it. `is_judge_side` stays
+/// optional: absence means the answer does not say, never exercise-side.
+#[derive(serde::Deserialize)]
+struct GameRoleWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id_name: String,
+    #[serde(default)]
+    is_judge_side: Option<bool>,
+}
+
+impl GameRoleWire {
+    fn into_role(self) -> GameRole {
+        GameRole {
+            id: self.id,
+            name: self.name,
+            id_name: self.id_name,
+            judge: self.is_judge_side,
+        }
+    }
+}
+
+/// The role book is a bare array on some answers and an object holding
+/// `game_roles` or `data` on others. Both decode; an object holding
+/// neither is an error rather than an empty vocabulary.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum GameRoleBookWire {
+    Bare(Vec<GameRoleWire>),
+    Wrapped(GameRoleBookEnvelopeWire),
+}
+
+#[derive(serde::Deserialize)]
+struct GameRoleBookEnvelopeWire {
+    game_roles: Option<Vec<GameRoleWire>>,
+    data: Option<Vec<GameRoleWire>>,
+}
+
+impl GameRoleBookWire {
+    fn into_roles(self) -> Result<Vec<GameRole>, BackendError> {
+        let rows = match self {
+            Self::Bare(rows) => rows,
+            Self::Wrapped(envelope) => envelope.game_roles.or(envelope.data).ok_or_else(|| {
+                BackendError::Other(
+                    "game-role answer without a `game_roles` or `data` list".to_string(),
+                )
+            })?,
+        };
+        Ok(rows.into_iter().map(GameRoleWire::into_role).collect())
+    }
 }
 
 /// One game-scoped seating role: the id the roster writes validate
@@ -4860,6 +4781,115 @@ pub struct GameRole {
     pub name: String,
     pub id_name: String,
     pub judge: Option<bool>,
+}
+
+/// The book is a bare array on some answers and an object holding
+/// `scenarios` on others. Both decode; neither silently drops malformed rows.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum ScenarioBookWire {
+    Bare(Vec<GameScenarioWire>),
+    Wrapped { scenarios: Vec<GameScenarioWire> },
+}
+
+impl ScenarioBookWire {
+    fn into_rows(self) -> Vec<GameScenarioWire> {
+        match self {
+            ScenarioBookWire::Bare(rows) => rows,
+            ScenarioBookWire::Wrapped { scenarios } => scenarios,
+        }
+    }
+}
+
+/// One scenario as the wire publishes it, with steps nested.
+#[derive(serde::Deserialize)]
+struct GameScenarioWire {
+    id: i64,
+    id_game: Option<i64>,
+    #[serde(default)]
+    position: i64,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    steps: Vec<GameScenarioStepWire>,
+}
+
+impl GameScenarioWire {
+    fn into_scenario(self, fallback_game: i64) -> GameScenario {
+        GameScenario {
+            id: self.id,
+            game_id: self.id_game.unwrap_or(fallback_game),
+            position: self.position,
+            title: self.title,
+            description: self.description,
+            steps: self
+                .steps
+                .into_iter()
+                .map(|step| step.into_step(self.id))
+                .collect(),
+        }
+    }
+}
+
+/// One nested step as the wire publishes it. `scenario_id` comes from the
+/// parent when converting, because the child does not carry it.
+#[derive(serde::Deserialize)]
+struct GameScenarioStepWire {
+    id: i64,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    content: String,
+    start_hour: Option<String>,
+    end_hour: Option<String>,
+    #[serde(default)]
+    substeps: Vec<GameScenarioSubstepWire>,
+}
+
+impl GameScenarioStepWire {
+    fn into_step(self, scenario_id: i64) -> GameScenarioStep {
+        GameScenarioStep {
+            id: self.id,
+            scenario_id,
+            position: self.position,
+            kind: self.kind,
+            content: self.content,
+            start_hour: nonempty_opt(self.start_hour),
+            end_hour: nonempty_opt(self.end_hour),
+            substeps: self
+                .substeps
+                .into_iter()
+                .map(GameScenarioSubstepWire::into_substep)
+                .collect(),
+        }
+    }
+}
+
+/// One command nested inside a step.
+#[derive(serde::Deserialize)]
+struct GameScenarioSubstepWire {
+    id: i64,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    content: String,
+}
+
+impl GameScenarioSubstepWire {
+    fn into_substep(self) -> GameScenarioSubstep {
+        GameScenarioSubstep {
+            id: self.id,
+            position: self.position,
+            content: self.content,
+        }
+    }
+}
+
+fn nonempty_opt(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
 }
 
 /// One scenario: a titled beat in a game's book, with ordered steps.
@@ -4928,18 +4958,24 @@ pub struct GameScenarioSubstep {
 /// clock. The record rather than a state: `state` says playing, played or
 /// skipped, `epoch` says which attempt, and `assumed_end` exists only for
 /// a played step — a skip carries the single decision instant elsewhere.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct GameStepRun {
     pub id: i64,
+    #[serde(default, rename = "id_scenario")]
     pub scenario_id: i64,
+    #[serde(default, rename = "id_step")]
     pub step_id: i64,
+    #[serde(default)]
     pub epoch: i64,
+    #[serde(default)]
     pub state: String,
     pub assumed_start: Option<String>,
     pub assumed_end: Option<String>,
     /// How many related personnel had not declared when the step started
     /// or was skipped — the skip's record pairs it with the override.
+    #[serde(default)]
     pub outstanding_at_start: i64,
+    #[serde(default)]
     pub overrode_readiness: bool,
 }
 
@@ -4947,11 +4983,15 @@ pub struct GameStepRun {
 /// them: whether they have declared, and whether they are asked at all. A
 /// judge-side name on the resolution is never waited for: showing them as
 /// "not ready" would send the Game Master to chase a referee.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StepReadinessPerson {
+    #[serde(rename = "id_user")]
     pub user_id: i64,
+    #[serde(default)]
     pub call_sign: String,
+    #[serde(default, rename = "is_ready")]
     pub ready: bool,
+    #[serde(default)]
     pub asked: bool,
 }
 
@@ -4960,50 +5000,74 @@ pub struct StepReadinessPerson {
 /// what a progress line draws, `outstanding` what the refusal reports, and
 /// `reason` the same sentence the refusal uses — a screen showing one
 /// wording and a refusal using another would be two rules.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StepReadiness {
     pub may_start: bool,
+    #[serde(default)]
     pub reason: String,
     pub related: i64,
     pub required: i64,
     pub ready: i64,
     pub outstanding: i64,
     pub excluded: i64,
+    #[serde(default)]
     pub personnel: Vec<StepReadinessPerson>,
 }
 
 /// A rewind's answer: what the erased attempt cost, table by table, plus
 /// which attempt was abandoned and which one the replay writes in.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct StepRewind {
+    #[serde(rename = "step")]
     pub step_id: i64,
+    #[serde(rename = "run")]
     pub run_id: i64,
+    #[serde(default)]
     pub abandoned_attempt: i64,
+    #[serde(default)]
     pub attempt: i64,
+    #[serde(default)]
     pub erased_orders: i64,
+    #[serde(default)]
     pub erased_reports: i64,
+    #[serde(default)]
     pub erased_telegrams: i64,
+    #[serde(default)]
     pub erased_judgements: i64,
+    #[serde(default)]
     pub erased_steps: i64,
 }
 
 /// One related post as the read renders it: the ref plus the name the
 /// spine knows it by — a client rendering "related to 12" would have to
 /// hold the whole task organisation to say what 12 is.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct RelatedPost {
+    #[serde(default)]
     pub kind: String,
     pub id: i64,
+    #[serde(default)]
     pub name: String,
 }
 
 /// One person a step's related list resolves to, and the call sign to
 /// hail them by. `via` names the ref that brought them in — the node
 /// the author picked, not a hull two levels down they never mentioned.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct RelatedPerson {
+    #[serde(rename = "id_user")]
     pub user_id: i64,
+    #[serde(default)]
     pub call_sign: String,
+}
+
+/// The two lists a related read answers with.
+#[derive(serde::Deserialize)]
+struct StepRelatedWire {
+    #[serde(default)]
+    related: Vec<RelatedPost>,
+    #[serde(default)]
+    personnel: Vec<RelatedPerson>,
 }
 
 /// A step's related list, resolved: the posts it names plus the
@@ -5014,6 +5078,155 @@ pub struct RelatedPerson {
 pub struct StepRelated {
     pub posts: Vec<RelatedPost>,
     pub personnel: Vec<RelatedPerson>,
+}
+
+/// One post reference on a `current-step` command.
+#[derive(serde::Deserialize)]
+struct CurrentStepViaWire {
+    #[serde(default)]
+    kind: String,
+    id: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepScenarioWire {
+    id: i64,
+    #[serde(default)]
+    title: String,
+}
+
+impl CurrentStepScenarioWire {
+    fn into_scenario(self) -> CurrentStepScenario {
+        CurrentStepScenario {
+            id: self.id,
+            title: self.title,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepSubstepWire {
+    id: i64,
+    #[serde(default)]
+    content: String,
+    via: CurrentStepViaWire,
+}
+
+impl CurrentStepSubstepWire {
+    fn into_substep(self) -> CurrentStepSubstep {
+        CurrentStepSubstep {
+            id: self.id,
+            content: self.content,
+            via_kind: self.via.kind,
+            via_id: self.via.id,
+            via_name: self.via.name,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepStepWire {
+    id: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    content: String,
+    window_end_at: Option<String>,
+    #[serde(default)]
+    substeps: Vec<CurrentStepSubstepWire>,
+}
+
+impl CurrentStepStepWire {
+    fn into_step(self) -> CurrentStepStep {
+        CurrentStepStep {
+            id: self.id,
+            kind: self.kind,
+            content: self.content,
+            window_end_at: self.window_end_at,
+            substeps: self
+                .substeps
+                .into_iter()
+                .map(CurrentStepSubstepWire::into_substep)
+                .collect(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepRunWire {
+    #[serde(default)]
+    state: String,
+    assumed_start: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepPlayingWire {
+    scenario: CurrentStepScenarioWire,
+    step: CurrentStepStepWire,
+    run: CurrentStepRunWire,
+}
+
+impl CurrentStepPlayingWire {
+    fn into_playing(self) -> CurrentStepPlaying {
+        CurrentStepPlaying {
+            scenario: self.scenario.into_scenario(),
+            step: self.step.into_step(),
+            state: self.run.state,
+            assumed_start: self.run.assumed_start,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepYouWire {
+    #[serde(default)]
+    ready: bool,
+    via: CurrentStepViaWire,
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepAskingWire {
+    scenario: CurrentStepScenarioWire,
+    step: CurrentStepStepWire,
+    #[serde(default)]
+    required: i64,
+    #[serde(default)]
+    outstanding: i64,
+    you: CurrentStepYouWire,
+}
+
+impl CurrentStepAskingWire {
+    fn into_asking(self) -> CurrentStepAsking {
+        CurrentStepAsking {
+            scenario: self.scenario.into_scenario(),
+            step: self.step.into_step(),
+            required: self.required,
+            outstanding: self.outstanding,
+            you_ready: self.you.ready,
+            you_via_kind: self.you.via.kind,
+            you_via_id: self.you.via.id,
+            you_via_name: self.you.via.name,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CurrentStepViewWire {
+    assumed_time: Option<String>,
+    current: Option<CurrentStepPlayingWire>,
+    asking: Option<CurrentStepAskingWire>,
+}
+
+impl CurrentStepViewWire {
+    fn into_view(self) -> CurrentStepView {
+        CurrentStepView {
+            assumed_time: self.assumed_time,
+            current: self.current.map(CurrentStepPlayingWire::into_playing),
+            asking: self.asking.map(CurrentStepAskingWire::into_asking),
+        }
+    }
 }
 
 /// One scenario as the `current-step` answer names it: the title the
@@ -5089,6 +5302,27 @@ pub struct CurrentStepView {
     pub asking: Option<CurrentStepAsking>,
 }
 
+#[derive(serde::Deserialize)]
+struct EchelonLevelWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id_name: String,
+    echelon_rank: i64,
+}
+
+impl EchelonLevelWire {
+    fn into_level(self) -> EchelonLevel {
+        EchelonLevel {
+            id: self.id,
+            name: self.name,
+            id_name: self.id_name,
+            echelon_rank: self.echelon_rank,
+        }
+    }
+}
+
 /// One level of the echelon vocabulary: the ordered levels a task
 /// organisation is built from (Unsur, Satuan Tugas, Gugus, Operasi
 /// Gabungan in the seed). Global master data, not per game — every
@@ -5130,6 +5364,104 @@ pub use crate::view::{hhmm_ok, hhmm_window_ok};
 // ===========================================================================
 // Saved Scenarios: the detached missions the landing's START FROM lists
 // ===========================================================================
+
+/// One Saved Scenario as the wire publishes it. Steps are sorted by
+/// `position` on conversion, because the array's order is not a promise.
+#[derive(serde::Deserialize)]
+struct ScenarioMissionWire {
+    id: i64,
+    #[serde(default)]
+    code: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    play_count: i64,
+    updated_at: Option<String>,
+    #[serde(default)]
+    steps: Vec<MissionStepWire>,
+}
+
+impl ScenarioMissionWire {
+    fn into_mission(self) -> ScenarioMission {
+        let mut steps: Vec<MissionStep> = self
+            .steps
+            .into_iter()
+            .map(MissionStepWire::into_step)
+            .collect();
+        steps.sort_by_key(|step| step.position);
+        ScenarioMission {
+            id: self.id,
+            code: self.code,
+            title: self.title,
+            description: self.description,
+            play_count: self.play_count,
+            updated_at: self.updated_at,
+            steps,
+        }
+    }
+}
+
+/// One Saved Scenario step as the wire publishes it.
+#[derive(serde::Deserialize)]
+struct MissionStepWire {
+    id: i64,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    content: String,
+    start_hour: Option<String>,
+    end_hour: Option<String>,
+    updated_at: Option<String>,
+    #[serde(default)]
+    substeps: Vec<MissionSubstepWire>,
+}
+
+impl MissionStepWire {
+    fn into_step(self) -> MissionStep {
+        let mut substeps: Vec<MissionSubstep> = self
+            .substeps
+            .into_iter()
+            .map(MissionSubstepWire::into_substep)
+            .collect();
+        substeps.sort_by_key(|substep| substep.position);
+        MissionStep {
+            id: self.id,
+            position: self.position,
+            kind: self.kind,
+            content: self.content,
+            start_hour: nonempty_opt(self.start_hour),
+            end_hour: nonempty_opt(self.end_hour),
+            updated_at: self.updated_at,
+            substeps,
+        }
+    }
+}
+
+/// One Saved Scenario command; its audience is the nested `related` hulls.
+#[derive(serde::Deserialize)]
+struct MissionSubstepWire {
+    id: i64,
+    #[serde(default)]
+    position: i64,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    related: Vec<RelatedHull>,
+}
+
+impl MissionSubstepWire {
+    fn into_substep(self) -> MissionSubstep {
+        MissionSubstep {
+            id: self.id,
+            position: self.position,
+            content: self.content,
+            units: self.related.into_iter().map(|hull| hull.unit_id).collect(),
+        }
+    }
+}
 
 /// One Saved Scenario: a detached mission, with no game anywhere.
 ///
@@ -5250,11 +5582,20 @@ pub struct MissionSubstep {
     pub units: Vec<i64>,
 }
 
+/// The `{related:[…]}` wrapper the template ladder answers with.
+#[derive(serde::Deserialize)]
+struct RelatedListWire {
+    related: Vec<RelatedHull>,
+}
+
 /// One hull a related list names, as the template ladder resolves it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct RelatedHull {
+    #[serde(rename = "id_unit")]
     pub unit_id: i64,
+    #[serde(default, rename = "unit_name")]
     pub name: String,
+    #[serde(default)]
     pub hull_number: String,
 }
 
@@ -5447,7 +5788,7 @@ pub fn date_ok(s: &str) -> bool {
 /// The client used to derive all of this from the roster and the placements,
 /// and derived it wrong: five conditions, four of them implemented, and a
 /// button disabled on a game the server would have accepted.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
 pub struct GameReadinessView {
     /// Whether `preparation` -> `execution` is permitted right now.
     pub can_execute: bool,
@@ -5471,6 +5812,60 @@ impl GameReadinessView {
         self.blockers
             .iter()
             .any(|b| b.contains("not declared themselves ready"))
+    }
+}
+
+/// The two roster shapes the server uses: a wrapped object on the read and
+/// writes, and a bare array on older answers. Both decode to the same rows.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RosterWire {
+    Bare(Vec<ParticipantWire>),
+    Wrapped { participants: Vec<ParticipantWire> },
+}
+
+impl RosterWire {
+    fn into_rows(self) -> Vec<ParticipantWire> {
+        match self {
+            RosterWire::Bare(rows) => rows,
+            RosterWire::Wrapped { participants } => participants,
+        }
+    }
+}
+
+/// One participant row as the wire publishes it.
+#[derive(serde::Deserialize)]
+struct ParticipantWire {
+    id_user: i64,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    id_game_role: i64,
+    #[serde(default)]
+    role_name: String,
+    #[serde(default)]
+    is_judge_side: bool,
+    #[serde(default)]
+    is_ready: bool,
+    joined_at: Option<String>,
+    #[serde(default, alias = "callsign")]
+    call_sign: String,
+}
+
+impl ParticipantWire {
+    fn into_participant(self) -> Participant {
+        Participant {
+            user_id: self.id_user,
+            user_name: self.user_name,
+            role_id: self.id_game_role,
+            role_name: self.role_name,
+            judge: self.is_judge_side,
+            ready: self.is_ready,
+            joined_at: self
+                .joined_at
+                .filter(|stamp| !stamp.trim().is_empty()),
+            call_sign: self.call_sign,
+        }
     }
 }
 
@@ -5498,22 +5893,29 @@ pub struct Participant {
 }
 
 /// One game piece with its current commander, if any.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct GameUnit {
+    #[serde(rename = "id_unit")]
     pub unit_id: i64,
+    #[serde(default)]
     pub unit_name: String,
+    #[serde(default)]
     pub hull_number: String,
     /// The hull's CLASS, as the server names it on every piece row.
     ///
     /// It used to be dropped here, and a dropped class is a class the
     /// console can only guess at: the details panel then had to say "no
     /// class" for a hull whose class the server published on every row.
+    #[serde(default, rename = "unit_class_name")]
     pub class_name: String,
+    #[serde(rename = "id_commander")]
     pub commander_id: Option<i64>,
+    #[serde(default)]
     pub commander_name: String,
     /// Task-organisation node the piece sits under, if any. Omitted
     /// for pieces in the exercise but outside the tree — absence is
     /// unassigned, never an error.
+    #[serde(rename = "id_hierarchy_node")]
     pub hierarchy_node: Option<i64>,
     /// THE HULL THAT CARRIES THIS PIECE, in this exercise. Absent for a
     /// piece on the water — and absence is "nowhere", not "unknown".
@@ -5521,12 +5923,16 @@ pub struct GameUnit {
     /// This is the exercise's own composition, which is why it is not the
     /// same question as `register_host`: a hull can be aboard in the plan
     /// and on the water in the register, or the other way round.
+    #[serde(rename = "id_host")]
     pub host: Option<i64>,
+    #[serde(default)]
     pub host_name: String,
     /// WHERE THE FLEET REGISTER SAYS THIS HULL BELONGS. The register's copy
     /// of the composition, carried so the console can say "she arrived
     /// with her boat" rather than "she has a boat somewhere".
+    #[serde(rename = "register_host_id")]
     pub register_host: Option<i64>,
+    #[serde(default)]
     pub register_host_name: String,
     /// WHAT THE REGISTER SAYS THIS HULL CARRIES — the pre-embarked units.
     ///
@@ -5534,6 +5940,7 @@ pub struct GameUnit {
     /// exercise aboard her, so this list is what a deployment will bring
     /// before anybody presses anything: the client draws the mechanism from
     /// it rather than discovering it in the next read.
+    #[serde(default)]
     pub register_contents: Vec<RegisterContent>,
 }
 
@@ -5543,16 +5950,56 @@ pub struct GameUnit {
 /// an assignment that brings contents has nothing to add for it. The register
 /// read (`GET /units/{id}/embarkations`) has no such flag — what it lists IS
 /// inside the host — and a register row parsed from there says `true`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct RegisterContent {
+    #[serde(rename = "id_unit")]
     pub unit_id: i64,
+    #[serde(default)]
     pub unit_name: String,
+    #[serde(default)]
     pub hull_number: String,
+    #[serde(default)]
     pub in_game: bool,
     /// The child's own host, as the row names it. On a register read this is
     /// the host being read.
+    #[serde(rename = "id_host")]
     pub host: Option<i64>,
+    #[serde(default)]
     pub host_name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct UnitCommanderWire {
+    /// Usually present, but the route already names the hull, so an
+    /// omitted field falls back to the path's id.
+    id_unit: Option<i64>,
+    id_user: i64,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    from_at: String,
+    to_at: Option<String>,
+    #[serde(default)]
+    note: String,
+}
+
+impl UnitCommanderWire {
+    fn into_commander(self, expected_unit: i64) -> Result<UnitCommander, BackendError> {
+        let unit_id = self.id_unit.unwrap_or(expected_unit);
+        if unit_id != expected_unit {
+            return Err(BackendError::Other(format!(
+                "malformed Minos commander history: id_unit {unit_id} does not match path {expected_unit}"
+            )));
+        }
+        Ok(UnitCommander {
+            unit_id,
+            user_id: self.id_user,
+            user_name: self.user_name,
+            from_at: self.from_at,
+            to_at: self.to_at,
+            note: self.note,
+        })
+    }
 }
 
 /// One row of a vessel's command history. The entry with no `to_at`
@@ -5566,6 +6013,60 @@ pub struct UnitCommander {
     pub from_at: String,
     pub to_at: Option<String>,
     pub note: String,
+}
+
+/// One published speed row. The medium is the row's identity — an
+/// entry without one cannot be chosen — while the label and flag may
+/// be absent and the figures are genuinely optional.
+#[derive(serde::Deserialize)]
+struct UnitSpeedEntryWire {
+    medium: String,
+    #[serde(default)]
+    medium_id_name: String,
+    #[serde(default)]
+    is_default: bool,
+    speed_max_kn: Option<f64>,
+    speed_cruise_kn: Option<f64>,
+    turn_rate_max_deg_s: Option<f64>,
+}
+
+impl UnitSpeedEntryWire {
+    fn into_entry(self) -> UnitSpeedEntry {
+        UnitSpeedEntry {
+            medium: self.medium,
+            medium_id_name: self.medium_id_name,
+            is_default: self.is_default,
+            speed_max_kn: self.speed_max_kn,
+            speed_cruise_kn: self.speed_cruise_kn,
+            turn_rate_max_deg_s: self.turn_rate_max_deg_s,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct UnitSpeedsWire {
+    id_unit: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    movement_domain: String,
+    #[serde(default)]
+    speeds: Vec<UnitSpeedEntryWire>,
+}
+
+impl UnitSpeedsWire {
+    fn into_speeds(self) -> UnitSpeeds {
+        UnitSpeeds {
+            id_unit: self.id_unit,
+            name: self.name,
+            movement_domain: self.movement_domain,
+            speeds: self
+                .speeds
+                .into_iter()
+                .map(UnitSpeedEntryWire::into_entry)
+                .collect(),
+        }
+    }
 }
 
 /// One hull's published speed figures for one medium. `is_default`
@@ -5622,6 +6123,29 @@ impl UnitSpeeds {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct UnitCapacityWire {
+    level: String,
+    id_level: i64,
+    max_aboard: i64,
+}
+
+impl UnitCapacityWire {
+    fn into_capacity(self) -> UnitCapacity {
+        UnitCapacity {
+            level: self.level,
+            id_level: self.id_level,
+            max_aboard: self.max_aboard,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CapacitiesWire {
+    #[serde(default)]
+    capacities: Vec<UnitCapacityWire>,
+}
+
 /// What a unit carries, and how many. `level` is a taxonomy level
 /// (class, type, …) and `id_level` its id; a client resolves the id
 /// against the taxonomy endpoints it already reads.
@@ -5632,6 +6156,42 @@ pub struct UnitCapacity {
     pub max_aboard: i64,
 }
 
+/// The units lists both embarkation reads answer with. An absent list is
+/// an empty one; a row without its id is an error.
+#[derive(serde::Deserialize)]
+struct EmbarkedUnitsWire {
+    #[serde(default)]
+    units: Vec<EmbarkedUnitWire>,
+}
+
+#[derive(serde::Deserialize)]
+struct EmbarkationCandidatesWire {
+    #[serde(default)]
+    units: Vec<EmbarkationCandidateWire>,
+}
+
+#[derive(serde::Deserialize)]
+struct EmbarkationCandidateWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hull_number: String,
+    #[serde(default)]
+    class_name: String,
+}
+
+impl EmbarkationCandidateWire {
+    fn into_candidate(self) -> EmbarkationCandidate {
+        EmbarkationCandidate {
+            id: self.id,
+            name: self.name,
+            hull_number: self.hull_number,
+            class_name: self.class_name,
+        }
+    }
+}
+
 /// A hull that could be put inside a host, or that is already inside
 /// one. The picker list and the contents list share the shape.
 #[derive(Debug, Clone, PartialEq)]
@@ -5640,6 +6200,33 @@ pub struct EmbarkationCandidate {
     pub name: String,
     pub hull_number: String,
     pub class_name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct EmbarkedUnitWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    hull_number: String,
+    #[serde(default)]
+    class_name: String,
+    #[serde(default)]
+    is_cleared: bool,
+    cleared_at: Option<String>,
+}
+
+impl EmbarkedUnitWire {
+    fn into_unit(self) -> EmbarkedUnit {
+        EmbarkedUnit {
+            id: self.id,
+            name: self.name,
+            hull_number: self.hull_number,
+            class_name: self.class_name,
+            is_cleared: self.is_cleared,
+            cleared_at: self.cleared_at,
+        }
+    }
 }
 
 /// A unit directly inside a host, as the contents list draws it.
@@ -5656,6 +6243,25 @@ pub struct EmbarkedUnit {
     pub cleared_at: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct OverCapacityWire {
+    level: String,
+    id_level: i64,
+    max_aboard: i64,
+    would_hold: i64,
+}
+
+impl OverCapacityWire {
+    fn into_over_capacity(self) -> OverCapacity {
+        OverCapacity {
+            level: self.level,
+            id_level: self.id_level,
+            max_aboard: self.max_aboard,
+            would_hold: self.would_hold,
+        }
+    }
+}
+
 /// A complement the whole attach or detach batch went past. A warning,
 /// not a refusal — the operation happened.
 #[derive(Debug, Clone, PartialEq)]
@@ -5666,12 +6272,41 @@ pub struct OverCapacity {
     pub would_hold: i64,
 }
 
+#[derive(serde::Deserialize)]
+struct EmbarkationResultWire {
+    #[serde(default)]
+    units: Vec<EmbarkedUnitWire>,
+    #[serde(default)]
+    over_capacity: Vec<OverCapacityWire>,
+}
+
 /// The host's contents after an attach or detach, with any complement
 /// the batch went past.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmbarkationResult {
     pub units: Vec<EmbarkedUnit>,
     pub over_capacity: Vec<OverCapacity>,
+}
+
+#[derive(serde::Deserialize)]
+struct AssetGroupWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id_name: String,
+    hull_count: i64,
+}
+
+impl AssetGroupWire {
+    fn into_group(self) -> AssetGroup {
+        AssetGroup {
+            id: self.id,
+            name: self.name,
+            id_name: self.id_name,
+            hull_count: self.hull_count,
+        }
+    }
 }
 
 /// One asset group (Aset Darat / Laut / Udara / Lainnya) with the
@@ -5682,6 +6317,27 @@ pub struct AssetGroup {
     pub name: String,
     pub id_name: String,
     pub hull_count: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct ServiceBranchCountWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id_name: String,
+    hull_count: i64,
+}
+
+impl ServiceBranchCountWire {
+    fn into_count(self) -> ServiceBranchCount {
+        ServiceBranchCount {
+            id: self.id,
+            name: self.name,
+            id_name: self.id_name,
+            hull_count: self.hull_count,
+        }
+    }
 }
 
 /// One service branch with the number of live hulls in it.
@@ -5695,6 +6351,61 @@ pub struct ServiceBranchCount {
 
 fn b2i(b: bool) -> i64 {
     if b { 1 } else { 0 }
+}
+
+#[derive(serde::Deserialize)]
+struct HullSpecificationWire {
+    version: i64,
+    speed_max_surface_kn: Option<f64>,
+    speed_cruise_kn: Option<f64>,
+    range_nm: Option<f64>,
+    loa_m: Option<f64>,
+    beam_m: Option<f64>,
+    draft_m: Option<f64>,
+    displacement_standard_t: Option<f64>,
+    displacement_full_t: Option<f64>,
+    turn_rate_max_deg_s: Option<f64>,
+}
+
+#[derive(serde::Deserialize)]
+struct HullClassWire {
+    id: i64,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(serde::Deserialize)]
+struct HullSpecWire {
+    current_specification: Option<HullSpecificationWire>,
+    unit_class: Option<HullClassWire>,
+}
+
+impl HullSpecWire {
+    fn into_spec(self, unit_id: i64) -> Result<HullSpec, BackendError> {
+        let Some(spec) = self.current_specification else {
+            return Err(BackendError::NoSpec { unit_id });
+        };
+        let class = self.unit_class.ok_or_else(|| {
+            BackendError::Other(format!(
+                "malformed Minos unit answer for {unit_id}: a published spec has no unit_class"
+            ))
+        })?;
+        Ok(HullSpec {
+            unit_id,
+            version: spec.version,
+            class_id: class.id,
+            class_name: class.name,
+            speed_kn: spec.speed_max_surface_kn,
+            cruise_kn: spec.speed_cruise_kn,
+            range_nm: spec.range_nm,
+            loa_m: spec.loa_m,
+            beam_m: spec.beam_m,
+            draft_m: spec.draft_m,
+            displacement_standard_t: spec.displacement_standard_t,
+            displacement_full_t: spec.displacement_full_t,
+            turn_rate_max_deg_s: spec.turn_rate_max_deg_s,
+        })
+    }
 }
 
 /// One hull's current figures (spec-sync ticket): the sim-driving
@@ -5754,7 +6465,7 @@ impl MinosMaster {
             None => format!("/units/{unit_id}"),
         };
         let data = self.get(token, &path)?;
-        Self::parse_hull_spec(&data, unit_id)
+        Self::parse_hull_spec(data, unit_id)
     }
 
     /// A vessel's command history, newest first. The current commander
@@ -5766,22 +6477,20 @@ impl MinosMaster {
         unit_id: i64,
     ) -> Result<Vec<UnitCommander>, BackendError> {
         let data = self.get(token, &format!("/units/{unit_id}/commander"))?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|c| {
-                Some(UnitCommander {
-                    unit_id: c["id_unit"].as_i64().unwrap_or(unit_id),
-                    user_id: c["id_user"].as_i64()?,
-                    user_name: c["user_name"].as_str().unwrap_or("").to_string(),
-                    from_at: c["from_at"].as_str().unwrap_or("").to_string(),
-                    to_at: c["to_at"].as_str().map(|s| s.to_string()),
-                    note: c["note"].as_str().unwrap_or("").to_string(),
-                })
-            })
-            .collect())
+        Self::parse_commander_history(data, unit_id)
+    }
+
+    /// One command-history answer. The person is the row's identity, so
+    /// `id_user` is required; the hull may be omitted (the route names it)
+    /// but never contradicted. Display text may be absent.
+    fn parse_commander_history(
+        data: serde_json::Value,
+        unit_id: i64,
+    ) -> Result<Vec<UnitCommander>, BackendError> {
+        let rows: Vec<UnitCommanderWire> = crate::backend::decode(data)?;
+        rows.into_iter()
+            .map(|row| row.into_commander(unit_id))
+            .collect()
     }
 
     /// The spec read, split from the transport so it is testable
@@ -5789,35 +6498,11 @@ impl MinosMaster {
     /// NoSpec refusal — never a zero-filled stand-in, which would
     /// draw a 0 m ship.
     pub fn parse_hull_spec(
-        data: &serde_json::Value,
+        data: serde_json::Value,
         unit_id: i64,
     ) -> Result<HullSpec, BackendError> {
-        let spec = data["current_specification"]
-            .as_object()
-            .cloned()
-            .unwrap_or_default();
-        if spec.is_empty() {
-            return Err(BackendError::NoSpec { unit_id });
-        }
-        let num = |key: &str| spec.get(key).and_then(|v| v.as_f64());
-        Ok(HullSpec {
-            unit_id,
-            version: spec.get("version").and_then(|v| v.as_i64()).unwrap_or(0),
-            class_id: data["unit_class"]["id"].as_i64().unwrap_or(0),
-            class_name: data["unit_class"]["name"]
-                .as_str()
-                .unwrap_or("")
-                .to_string(),
-            speed_kn: num("speed_max_surface_kn"),
-            cruise_kn: num("speed_cruise_kn"),
-            range_nm: num("range_nm"),
-            loa_m: num("loa_m"),
-            beam_m: num("beam_m"),
-            draft_m: num("draft_m"),
-            displacement_standard_t: num("displacement_standard_t"),
-            displacement_full_t: num("displacement_full_t"),
-            turn_rate_max_deg_s: num("turn_rate_max_deg_s"),
-        })
+        let wire: HullSpecWire = crate::backend::decode(data)?;
+        wire.into_spec(unit_id)
     }
 
     /// Fetch one hull's current figures and store them. The caller
@@ -5862,30 +6547,23 @@ impl MinosMaster {
     /// and an order cannot disagree about the limit.
     pub fn unit_speeds(&self, token: &str, unit_id: i64) -> Result<UnitSpeeds, BackendError> {
         let data = self.get(token, &format!("/units/{unit_id}/speeds"))?;
-        Ok(Self::parse_unit_speeds(&data, unit_id))
+        Self::parse_unit_speeds(data, unit_id)
     }
 
-    pub fn parse_unit_speeds(data: &serde_json::Value, unit_id: i64) -> UnitSpeeds {
-        let speeds = data["speeds"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|entry| UnitSpeedEntry {
-                medium: entry["medium"].as_str().unwrap_or("").to_string(),
-                medium_id_name: entry["medium_id_name"].as_str().unwrap_or("").to_string(),
-                is_default: entry["is_default"].as_bool().unwrap_or(false),
-                speed_max_kn: entry["speed_max_kn"].as_f64(),
-                speed_cruise_kn: entry["speed_cruise_kn"].as_f64(),
-                turn_rate_max_deg_s: entry["turn_rate_max_deg_s"].as_f64(),
-            })
-            .collect();
-        UnitSpeeds {
-            id_unit: data["id_unit"].as_i64().unwrap_or(unit_id),
-            name: data["name"].as_str().unwrap_or("").to_string(),
-            movement_domain: data["movement_domain"].as_str().unwrap_or("").to_string(),
-            speeds,
+    /// The speed answer is the hull's own: a response naming another
+    /// hull is a malformed answer, not a table to draw for this one.
+    pub fn parse_unit_speeds(
+        data: serde_json::Value,
+        unit_id: i64,
+    ) -> Result<UnitSpeeds, BackendError> {
+        let wire: UnitSpeedsWire = crate::backend::decode(data)?;
+        if wire.id_unit != unit_id {
+            return Err(BackendError::Other(format!(
+                "malformed Minos speed answer: id_unit {} does not match path {unit_id}",
+                wire.id_unit
+            )));
         }
+        Ok(wire.into_speeds())
     }
 
     /// What a unit carries, and how many — per hull, not per class.
@@ -5897,21 +6575,16 @@ impl MinosMaster {
         unit_id: i64,
     ) -> Result<Vec<UnitCapacity>, BackendError> {
         let data = self.get(token, &format!("/units/{unit_id}/capacities"))?;
-        Ok(Self::parse_capacities(&data))
+        Self::parse_capacities(data)
     }
 
-    pub fn parse_capacities(data: &serde_json::Value) -> Vec<UnitCapacity> {
-        data["capacities"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|c| UnitCapacity {
-                level: c["level"].as_str().unwrap_or("").to_string(),
-                id_level: c["id_level"].as_i64().unwrap_or(0),
-                max_aboard: c["max_aboard"].as_i64().unwrap_or(0),
-            })
-            .collect()
+    pub fn parse_capacities(data: serde_json::Value) -> Result<Vec<UnitCapacity>, BackendError> {
+        let wire: CapacitiesWire = crate::backend::decode(data)?;
+        Ok(wire
+            .capacities
+            .into_iter()
+            .map(UnitCapacityWire::into_capacity)
+            .collect())
     }
 
     /// What could be put inside a unit: live, not the host, not already
@@ -5930,7 +6603,7 @@ impl MinosMaster {
         unit_id: i64,
     ) -> Result<Vec<EmbarkationCandidate>, BackendError> {
         let data = self.get(token, &format!("/units/{unit_id}/embarkation-candidates"))?;
-        Ok(Self::parse_embarkation_units(&data))
+        Self::parse_embarkation_units(data)
     }
 
     /// What is directly inside a unit, in the register's copy.
@@ -5942,43 +6615,27 @@ impl MinosMaster {
         unit_id: i64,
     ) -> Result<Vec<EmbarkedUnit>, BackendError> {
         let data = self.get(token, &format!("/units/{unit_id}/embarkations"))?;
-        Ok(Self::parse_embarked_units(&data))
+        Self::parse_embarked_units(data)
     }
 
-    fn parse_embarked_unit(u: &serde_json::Value) -> EmbarkedUnit {
-        EmbarkedUnit {
-            id: u["id"].as_i64().unwrap_or(0),
-            name: u["name"].as_str().unwrap_or("").to_string(),
-            hull_number: u["hull_number"].as_str().unwrap_or("").to_string(),
-            class_name: u["class_name"].as_str().unwrap_or("").to_string(),
-            is_cleared: u["is_cleared"].as_bool().unwrap_or(false),
-            cleared_at: u["cleared_at"].as_str().map(|s| s.to_string()),
-        }
+    fn parse_embarked_units(data: serde_json::Value) -> Result<Vec<EmbarkedUnit>, BackendError> {
+        let wire: EmbarkedUnitsWire = crate::backend::decode(data)?;
+        Ok(wire
+            .units
+            .into_iter()
+            .map(EmbarkedUnitWire::into_unit)
+            .collect())
     }
 
-    fn parse_embarked_units(data: &serde_json::Value) -> Vec<EmbarkedUnit> {
-        data["units"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(Self::parse_embarked_unit)
-            .collect()
-    }
-
-    fn parse_embarkation_units(data: &serde_json::Value) -> Vec<EmbarkationCandidate> {
-        data["units"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|u| EmbarkationCandidate {
-                id: u["id"].as_i64().unwrap_or(0),
-                name: u["name"].as_str().unwrap_or("").to_string(),
-                hull_number: u["hull_number"].as_str().unwrap_or("").to_string(),
-                class_name: u["class_name"].as_str().unwrap_or("").to_string(),
-            })
-            .collect()
+    fn parse_embarkation_units(
+        data: serde_json::Value,
+    ) -> Result<Vec<EmbarkationCandidate>, BackendError> {
+        let wire: EmbarkationCandidatesWire = crate::backend::decode(data)?;
+        Ok(wire
+            .units
+            .into_iter()
+            .map(EmbarkationCandidateWire::into_candidate)
+            .collect())
     }
 
     /// Put units directly inside another. All-or-nothing: a ring, a unit
@@ -5998,7 +6655,7 @@ impl MinosMaster {
     ) -> Result<EmbarkationResult, BackendError> {
         let body = serde_json::json!({ "unit_ids": unit_ids });
         let data = self.post(token, &format!("/units/{unit_id}/embarkations"), body)?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
     /// Take units out of a hull. A physical delete, all-or-nothing, with
@@ -6019,7 +6676,7 @@ impl MinosMaster {
             &format!("/units/{unit_id}/embarkations/detach"),
             body,
         )?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
     /// What one piece of an exercise carries: the exercise's OWN
@@ -6036,7 +6693,7 @@ impl MinosMaster {
             token,
             &format!("/games/{game_id}/units/{unit_id}/embarkations"),
         )?;
-        Ok(Self::parse_embarked_units(&data))
+        Self::parse_embarked_units(data)
     }
 
     /// Put pieces directly inside one of an exercise's pieces. Same
@@ -6056,7 +6713,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}/embarkations"),
             body,
         )?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
     /// Take pieces out of one of an exercise's pieces. A piece that
@@ -6075,7 +6732,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}/embarkations/detach"),
             body,
         )?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
     /// Let the pieces inside one piece act: the host's permission for
@@ -6094,7 +6751,7 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}/embarkations/clear"),
             body,
         )?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
     /// Take the host's permission back. Legs already sailed stay sailed;
@@ -6112,33 +6769,25 @@ impl MinosMaster {
             &format!("/games/{game_id}/units/{unit_id}/embarkations/revoke"),
             body,
         )?;
-        Ok(Self::parse_embarkation_result(&data))
+        Self::parse_embarkation_result(data)
     }
 
-    fn parse_embarkation_result(data: &serde_json::Value) -> EmbarkationResult {
-        let units = data["units"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(Self::parse_embarked_unit)
-            .collect();
-        let over_capacity = data["over_capacity"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|c| OverCapacity {
-                level: c["level"].as_str().unwrap_or("").to_string(),
-                id_level: c["id_level"].as_i64().unwrap_or(0),
-                max_aboard: c["max_aboard"].as_i64().unwrap_or(0),
-                would_hold: c["would_hold"].as_i64().unwrap_or(0),
-            })
-            .collect();
-        EmbarkationResult {
-            units,
-            over_capacity,
-        }
+    fn parse_embarkation_result(
+        data: serde_json::Value,
+    ) -> Result<EmbarkationResult, BackendError> {
+        let wire: EmbarkationResultWire = crate::backend::decode(data)?;
+        Ok(EmbarkationResult {
+            units: wire
+                .units
+                .into_iter()
+                .map(EmbarkedUnitWire::into_unit)
+                .collect(),
+            over_capacity: wire
+                .over_capacity
+                .into_iter()
+                .map(OverCapacityWire::into_over_capacity)
+                .collect(),
+        })
     }
 
     // ── Fleet picker: asset groups and service-branch counts ───────────
@@ -6149,18 +6798,15 @@ impl MinosMaster {
     /// unclassified category is counted as `Aset Lainnya`.
     pub fn asset_groups(&self, token: &str) -> Result<Vec<AssetGroup>, BackendError> {
         let data = self.get(token, "/units/asset-groups")?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|g| AssetGroup {
-                id: g["id"].as_i64().unwrap_or(0),
-                name: g["name"].as_str().unwrap_or("").to_string(),
-                id_name: g["id_name"].as_str().unwrap_or("").to_string(),
-                hull_count: g["hull_count"].as_i64().unwrap_or(0),
-            })
-            .collect())
+        Self::parse_asset_groups(data)
+    }
+
+    /// The asset-group counts. An id names the tab and a hull count is
+    /// the tab's number, so both are required; the two display names
+    /// may be absent.
+    fn parse_asset_groups(data: serde_json::Value) -> Result<Vec<AssetGroup>, BackendError> {
+        let rows: Vec<AssetGroupWire> = crate::backend::decode(data)?;
+        Ok(rows.into_iter().map(AssetGroupWire::into_group).collect())
     }
 
     /// Every service branch with the number of live hulls in it. Every
@@ -6170,17 +6816,17 @@ impl MinosMaster {
         token: &str,
     ) -> Result<Vec<ServiceBranchCount>, BackendError> {
         let data = self.get(token, "/units/service-branches")?;
-        Ok(data
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|b| ServiceBranchCount {
-                id: b["id"].as_i64().unwrap_or(0),
-                name: b["name"].as_str().unwrap_or("").to_string(),
-                id_name: b["id_name"].as_str().unwrap_or("").to_string(),
-                hull_count: b["hull_count"].as_i64().unwrap_or(0),
-            })
+        Self::parse_service_branch_counts(data)
+    }
+
+    /// The service-branch counts, with the same required id and count.
+    fn parse_service_branch_counts(
+        data: serde_json::Value,
+    ) -> Result<Vec<ServiceBranchCount>, BackendError> {
+        let rows: Vec<ServiceBranchCountWire> = crate::backend::decode(data)?;
+        Ok(rows
+            .into_iter()
+            .map(ServiceBranchCountWire::into_count)
             .collect())
     }
 }
@@ -6263,7 +6909,7 @@ mod scenario_tests {
                 { "id": 2, "id_scenario": 12, "position": 1, "content": "", "start_hour": null, "end_hour": null }
             ]
         });
-        let s = MinosMaster::parse_scenario(&v, 3).expect("a scenario with an id decodes");
+        let s = MinosMaster::parse_scenario(v, 3).expect("a scenario with an id decodes");
         assert_eq!(s.id, 12);
         assert_eq!(s.title, "First light");
         assert_eq!(s.steps.len(), 2);
@@ -6281,28 +6927,31 @@ mod scenario_tests {
     #[test]
     fn a_scenario_without_an_id_is_refused() {
         let v = serde_json::json!({ "id_game": 3, "title": "nameless" });
-        assert!(MinosMaster::parse_scenario(&v, 3).is_err());
+        assert!(MinosMaster::parse_scenario(v, 3).is_err());
     }
 
-    /// A step with no id is dropped rather than rendered: the composer's
-    /// delete and edit verbs address steps by id, and a row that cannot be
-    /// addressed is a row whose buttons all fail.
-    ///
-    /// The step that IS addressable carries NO `id_scenario` of its own, and
-    /// is kept anyway, because the parent supplies it. Reading it from the
-    /// child instead dropped this row too, which is what the first version
-    /// of this test found.
+    /// A step with no id refuses the book. The composer's delete and edit
+    /// verbs address steps by id, so keeping the rest would hand it a list
+    /// whose rows cannot all be edited.
+    #[test]
+    fn a_step_without_an_id_is_refused() {
+        let v: serde_json::Value = serde_json::json!({
+            "id": 5, "id_game": 3, "position": 0, "title": "t",
+            "steps": [{ "position": 0, "content": "no id" }]
+        });
+        assert!(MinosMaster::parse_scenario(v, 3).is_err());
+    }
+
+    /// The step carries NO `id_scenario` of its own; the parent supplies it.
     #[test]
     fn a_step_takes_its_scenario_from_the_parent() {
         let v: serde_json::Value = serde_json::json!({
             "id": 5, "id_game": 3, "position": 0, "title": "t",
-            "steps": [
-                { "position": 0, "content": "no id" },
-                { "id": 2, "position": 1, "content": "has an id" }
-            ]
+            "steps": [{ "id": 2, "position": 1, "content": "has an id" }]
         });
-        let s = MinosMaster::parse_scenario(&v, 3).expect("the scenario itself decodes");
+        let s = MinosMaster::parse_scenario(v, 3).expect("the scenario itself decodes");
         assert_eq!(s.steps.len(), 1);
+        assert_eq!(s.steps[0].scenario_id, 5);
         assert_eq!(s.steps[0].content, "has an id");
     }
 
@@ -6318,16 +6967,57 @@ mod scenario_tests {
                 "id": 9, "position": 0, "kind": "orders", "content": "take station",
                 "substeps": [
                     { "id": 20, "position": 1, "content": "second" },
-                    { "position": 0, "content": "no id, dropped" },
                     { "id": 19, "position": 0, "content": "first" }
                 ]
             }]
         });
-        let s = MinosMaster::parse_scenario(&v, 3).expect("a scenario");
+        let s = MinosMaster::parse_scenario(v, 3).expect("a scenario");
         assert_eq!(s.steps[0].kind, "orders");
         let ids: Vec<i64> = s.steps[0].substeps.iter().map(|c| c.id).collect();
-        assert_eq!(ids, vec![20, 19], "kept in the server's order, one dropped");
+        assert_eq!(ids, vec![20, 19], "kept in the server's order");
         assert_eq!(s.steps[0].substeps[0].content, "second");
+    }
+
+    #[test]
+    fn a_substep_without_an_id_is_refused() {
+        let v: serde_json::Value = serde_json::json!({
+            "id": 5, "id_game": 3, "title": "t",
+            "steps": [{
+                "id": 9, "position": 0,
+                "substeps": [{ "position": 0, "content": "no id" }]
+            }]
+        });
+        assert!(MinosMaster::parse_scenario(v, 3).is_err());
+    }
+
+    /// The book arrives both as a bare array and as `{scenarios:[…]}`. Both
+    /// shapes decode, and a scenario without its game id inherits the game
+    /// that was asked for.
+    #[test]
+    fn the_book_decodes_bare_and_wrapped() {
+        let row = serde_json::json!({
+            "id": 12,
+            "position": 0,
+            "title": "First light",
+            "steps": []
+        });
+        for shape in [
+            serde_json::json!([row.clone()]),
+            serde_json::json!({ "scenarios": [row] }),
+        ] {
+            let book = MinosMaster::parse_scenarios(shape, 3).expect("the book decodes");
+            assert_eq!(book.len(), 1);
+            assert_eq!(book[0].game_id, 3);
+            assert_eq!(book[0].title, "First light");
+        }
+    }
+
+    /// A scenario without its required title is refused, rather than drawn as
+    /// an unnamed row the author cannot identify.
+    #[test]
+    fn a_scenario_without_a_title_is_refused() {
+        let v = serde_json::json!({ "id": 12, "id_game": 3 });
+        assert!(MinosMaster::parse_scenario(v, 3).is_err());
     }
 }
 
@@ -6336,7 +7026,7 @@ mod mission_tests {
     use super::MinosMaster;
 
     fn mission(v: serde_json::Value) -> super::ScenarioMission {
-        MinosMaster::parse_mission(&v).expect("a mission with an id")
+        MinosMaster::parse_mission(v).expect("a mission with an id")
     }
 
     /// A Saved Scenario's steps come back ordered by `position`, because the
@@ -6435,23 +7125,52 @@ mod mission_tests {
     /// a draft either seeds from THIS mission or it does not exist.
     #[test]
     fn a_mission_without_an_id_is_refused() {
-        assert!(MinosMaster::parse_mission(&serde_json::json!({ "title": "n" })).is_err());
+        assert!(MinosMaster::parse_mission(serde_json::json!({ "title": "n" })).is_err());
     }
 
     /// The template ladder resolves an audience to hulls by REGISTER id, and
     /// the label is what a card prints.
     #[test]
     fn a_related_hull_reads_its_register_id_and_labels() {
-        let hulls = MinosMaster::parse_related_hulls(&serde_json::json!({
+        let hulls = MinosMaster::parse_related_hulls(serde_json::json!({
             "related": [
                 { "id_unit": 351, "unit_name": "KRI Ahmad Yani", "hull_number": "351" },
                 { "id_unit": 352, "unit_name": "", "hull_number": "352" }
             ]
-        }));
+        }))
+        .expect("the related hulls decode");
         assert_eq!(hulls.len(), 2);
         assert_eq!(hulls[0].unit_id, 351);
         assert_eq!(hulls[0].label(), "KRI Ahmad Yani 351");
         assert_eq!(hulls[1].label(), "352", "a nameless hull is its pennant");
+    }
+
+    #[test]
+    fn a_mission_without_a_title_is_refused() {
+        assert!(MinosMaster::parse_mission(serde_json::json!({ "id": 1 })).is_err());
+    }
+
+    #[test]
+    fn mission_steps_and_substeps_need_their_ids() {
+        let no_step_id = serde_json::json!({
+            "id": 1, "title": "t",
+            "steps": [{ "position": 0, "content": "a" }]
+        });
+        assert!(MinosMaster::parse_mission(no_step_id).is_err());
+
+        let no_substep_id = serde_json::json!({
+            "id": 1, "title": "t",
+            "steps": [{
+                "id": 2, "position": 0,
+                "substeps": [{ "position": 0, "content": "a" }]
+            }]
+        });
+        assert!(MinosMaster::parse_mission(no_substep_id).is_err());
+    }
+
+    #[test]
+    fn a_related_list_without_the_wrapper_is_refused() {
+        assert!(MinosMaster::parse_related_hulls(serde_json::json!({})).is_err());
     }
 }
 
@@ -6460,7 +7179,7 @@ mod game_prose_tests {
     use super::{GameDetail, MinosMaster, TimeWindow};
 
     fn detail(v: serde_json::Value) -> GameDetail {
-        MinosMaster::parse_game_detail(&v, 7)
+        MinosMaster::parse_game_detail(v).expect("a game detail decodes")
     }
 
     /// `max_echelon_rank` is a RANK NUMBER — `40`, not a hierarchy id — so it
@@ -6479,12 +7198,39 @@ mod game_prose_tests {
         assert_eq!(none.max_echelon_rank, None, "no ceiling, not rank zero");
     }
 
+    /// A detail body without the game's own identity is refused. The old
+    /// read filled a missing id from the request and a missing name with an
+    /// empty string, which made a broken answer look like a nameless game.
+    #[test]
+    fn a_detail_without_its_identity_is_refused() {
+        let no_id = serde_json::json!({
+            "name": "n", "mode": "maneuver", "state": "planning"
+        });
+        assert!(MinosMaster::parse_game_detail(no_id).is_err());
+
+        let no_name = serde_json::json!({
+            "id": 7, "mode": "maneuver", "state": "planning"
+        });
+        assert!(MinosMaster::parse_game_detail(no_name).is_err());
+    }
+
+    /// An unknown pace is not guessed into `fast`: it stays absent, and the
+    /// caller falls back to the ceremony-applying reading.
+    #[test]
+    fn an_unknown_pace_reads_as_no_pace() {
+        let d = detail(serde_json::json!({
+            "id": 7, "name": "n", "mode": "maneuver", "state": "planning",
+            "pace": "turbo"
+        }));
+        assert_eq!(d.pace, None);
+    }
+
     /// A list row carries the instant it was made: the landing's `WHEN` column
     /// reads `created_at` and nothing else (there is no origin field to read —
     /// erratum 11).
     #[test]
     fn a_game_row_carries_when_it_was_made() {
-        let row = MinosMaster::parse_game_row(&serde_json::json!({
+        let row = MinosMaster::parse_game_row(serde_json::json!({
             "id": 12,
             "name": "Baltic Shield 26",
             "mode": "maneuver",
@@ -6496,6 +7242,41 @@ mod game_prose_tests {
         assert_eq!(row.created_at, "2026-10-23T09:41:00+07:00");
         assert_eq!(row.mode, "maneuver");
         assert_eq!(row.state, "planning");
+
+        assert!(
+            MinosMaster::parse_game_row(serde_json::json!({
+                "name": "No Id",
+                "state": "planning"
+            }))
+            .is_err(),
+            "a game row without its id cannot be opened"
+        );
+    }
+
+    #[test]
+    fn a_directory_row_needs_its_account_id_and_keeps_an_absent_status_absent() {
+        let user = MinosMaster::parse_user_row(serde_json::json!({
+            "id": 6,
+            "username": "budi",
+            "name": "Budi Santoso",
+            "pangkat": "Serda",
+            "status": { "id": 9, "name": "Active" }
+        }))
+        .expect("a user row with an id");
+        assert_eq!(user.id, 6);
+        assert_eq!(user.username, "budi");
+        assert_eq!(user.status_id, Some(9));
+        assert_eq!(user.status_name, "Active");
+
+        let bare = MinosMaster::parse_user_row(serde_json::json!({ "id": 7 }))
+            .expect("the prose may be absent");
+        assert_eq!(bare.status_id, None);
+        assert!(bare.status_name.is_empty());
+
+        assert!(
+            MinosMaster::parse_user_row(serde_json::json!({ "username": "no-id" })).is_err(),
+            "a directory row without its account id cannot be seated"
+        );
     }
 
     /// The bug this fixes: `description` was sent by the create form and
@@ -6916,7 +7697,7 @@ mod window_authoring_tests {
         let bare = serde_json::json!([row]);
 
         for shape in [wrapped, bare] {
-            let roster = MinosMaster::parse_roster(&shape);
+            let roster = MinosMaster::parse_roster(shape.clone()).expect("the roster decodes");
             assert_eq!(roster.len(), 1, "shape {shape}");
             assert_eq!(roster[0].user_id, 4);
             assert_eq!(roster[0].role_name, "Game Master");
@@ -6924,12 +7705,38 @@ mod window_authoring_tests {
         }
     }
 
-    /// An envelope that is neither shape must not invent rows, and must not
-    /// panic on a missing key either.
+    /// An answer that is neither shape is a decode failure, not an empty
+    /// roster. The old empty fallback made a seated game look unseated.
     #[test]
-    fn an_unrecognised_roster_envelope_is_empty_rather_than_wrong() {
-        assert!(MinosMaster::parse_roster(&serde_json::json!({})).is_empty());
-        assert!(MinosMaster::parse_roster(&serde_json::json!(null)).is_empty());
+    fn an_unrecognised_roster_envelope_is_refused() {
+        assert!(MinosMaster::parse_roster(serde_json::json!({})).is_err());
+        assert!(MinosMaster::parse_roster(serde_json::json!(null)).is_err());
+    }
+
+    #[test]
+    fn a_roster_row_without_a_user_id_is_refused() {
+        let wrapped = serde_json::json!({
+            "participants": [{ "user_name": "No Id", "id_game_role": 18 }]
+        });
+        assert!(MinosMaster::parse_roster(wrapped).is_err());
+    }
+
+    /// Older roster answers spelled the field `callsign`; the typed row keeps
+    /// accepting that alias, because a dropped call sign is a seat with no
+    /// name on the net.
+    #[test]
+    fn a_callsign_alias_still_names_the_seat() {
+        let wrapped = serde_json::json!({
+            "participants": [{
+                "id_user": 4,
+                "user_name": "Super User",
+                "id_game_role": 18,
+                "role_name": "Game Master",
+                "callsign": "OVERLORD"
+            }]
+        });
+        let roster = MinosMaster::parse_roster(wrapped).expect("the alias decodes");
+        assert_eq!(roster[0].call_sign, "OVERLORD");
     }
 
     // ── Deployed-unit reads: speeds, capacities, embarkations ──────────
@@ -6963,7 +7770,7 @@ mod window_authoring_tests {
                 }
             ]
         });
-        let speeds = MinosMaster::parse_unit_speeds(&data, 42);
+        let speeds = MinosMaster::parse_unit_speeds(data, 42).expect("the speed answer decodes");
         assert_eq!(speeds.id_unit, 42);
         assert_eq!(speeds.name, "KRI Ahmad Yani");
         assert_eq!(speeds.movement_domain, "Sea");
@@ -6977,10 +7784,32 @@ mod window_authoring_tests {
     }
 
     #[test]
-    fn unit_speeds_empty_when_no_speeds_key() {
-        let speeds = MinosMaster::parse_unit_speeds(&serde_json::json!({}), 7);
+    fn unit_speeds_without_a_list_is_an_empty_table() {
+        let speeds = MinosMaster::parse_unit_speeds(serde_json::json!({ "id_unit": 7 }), 7)
+            .expect("an absent list is no published speed");
         assert_eq!(speeds.id_unit, 7);
         assert!(speeds.speeds.is_empty());
+    }
+
+    #[test]
+    fn a_speed_answer_must_name_the_hull_it_belongs_to() {
+        assert!(
+            MinosMaster::parse_unit_speeds(serde_json::json!({ "id_unit": 8, "speeds": [] }), 7)
+                .is_err(),
+            "a table for another hull is not this hull's table"
+        );
+        assert!(
+            MinosMaster::parse_unit_speeds(serde_json::json!({ "speeds": [] }), 7).is_err(),
+            "an answer without its hull id cannot be verified"
+        );
+        assert!(
+            MinosMaster::parse_unit_speeds(
+                serde_json::json!({ "id_unit": 7, "speeds": [{ "speed_max_kn": 12.0 }] }),
+                7
+            )
+            .is_err(),
+            "a speed row without a medium cannot be chosen"
+        );
     }
 
     /// An order names no medium, so the helm's ceiling is the entry Minos
@@ -6999,7 +7828,8 @@ mod window_authoring_tests {
         };
         // The default wins even when the hull's domain names another entry.
         let default_wins = MinosMaster::parse_unit_speeds(
-            &serde_json::json!({
+            serde_json::json!({
+                "id_unit": 1,
                 "movement_domain": "Sea",
                 "speeds": [
                     entry("Air", true, Some(100.0)),
@@ -7007,7 +7837,8 @@ mod window_authoring_tests {
                 ]
             }),
             1,
-        );
+        )
+        .expect("the speed answer decodes");
         assert_eq!(
             default_wins.judged().map(|entry| entry.medium.as_str()),
             Some("Air"),
@@ -7015,7 +7846,8 @@ mod window_authoring_tests {
         );
         // No default: the hull's own domain.
         let by_domain = MinosMaster::parse_unit_speeds(
-            &serde_json::json!({
+            serde_json::json!({
+                "id_unit": 2,
                 "movement_domain": "Sea",
                 "speeds": [
                     entry("Land", false, Some(40.0)),
@@ -7023,14 +7855,16 @@ mod window_authoring_tests {
                 ]
             }),
             2,
-        );
+        )
+        .expect("the speed answer decodes");
         assert_eq!(
             by_domain.judged().map(|entry| entry.medium.as_str()),
             Some("Sea")
         );
         // No default and no domain match: only a sole entry is unambiguous.
         let sole = MinosMaster::parse_unit_speeds(
-            &serde_json::json!({
+            serde_json::json!({
+                "id_unit": 3,
                 "movement_domain": "Amphibious",
                 "speeds": [
                     entry("Land", false, Some(40.0)),
@@ -7038,10 +7872,15 @@ mod window_authoring_tests {
                 ]
             }),
             3,
+        )
+        .expect("the speed answer decodes");
+        assert_eq!(
+            sole.judged().map(|entry| entry.medium.as_str()),
+            Some("Land")
         );
-        assert_eq!(sole.judged().map(|entry| entry.medium.as_str()), Some("Land"));
         let two = MinosMaster::parse_unit_speeds(
-            &serde_json::json!({
+            serde_json::json!({
+                "id_unit": 4,
                 "movement_domain": "Amphibious",
                 "speeds": [
                     entry("Land", false, Some(40.0)),
@@ -7049,7 +7888,8 @@ mod window_authoring_tests {
                 ]
             }),
             4,
-        );
+        )
+        .expect("the speed answer decodes");
         assert!(
             two.judged().is_none(),
             "an amphibious hull must name the medium"
@@ -7064,7 +7904,7 @@ mod window_authoring_tests {
                 { "level": "type", "id_level": 3321, "max_aboard": 2 }
             ]
         });
-        let caps = MinosMaster::parse_capacities(&data);
+        let caps = MinosMaster::parse_capacities(data).expect("the capacity answer decodes");
         assert_eq!(caps.len(), 2);
         assert_eq!(caps[0].level, "class");
         assert_eq!(caps[0].id_level, 555);
@@ -7072,6 +7912,24 @@ mod window_authoring_tests {
         assert_eq!(caps[1].level, "type");
         assert_eq!(caps[1].id_level, 3321);
         assert_eq!(caps[1].max_aboard, 2);
+
+        assert!(
+            MinosMaster::parse_capacities(serde_json::json!({
+                "capacities": [{ "id_level": 555, "max_aboard": 4 }]
+            }))
+            .is_err(),
+            "a complement without its level cannot be resolved"
+        );
+        assert!(
+            MinosMaster::parse_capacities(serde_json::json!({
+                "capacities": [{ "level": "class", "id_level": 555 }]
+            }))
+            .is_err(),
+            "a complement without its ceiling is not a limit"
+        );
+        assert!(MinosMaster::parse_capacities(serde_json::json!({}))
+            .expect("an absent list is no declared complement")
+            .is_empty());
     }
 
     #[test]
@@ -7081,12 +7939,21 @@ mod window_authoring_tests {
                 { "id": 9987, "name": "KRI Heli", "hull_number": "H-01", "class_name": "AS565" }
             ]
         });
-        let units = MinosMaster::parse_embarkation_units(&data);
+        let units =
+            MinosMaster::parse_embarkation_units(data).expect("the candidate answer decodes");
         assert_eq!(units.len(), 1);
         assert_eq!(units[0].id, 9987);
         assert_eq!(units[0].name, "KRI Heli");
         assert_eq!(units[0].hull_number, "H-01");
         assert_eq!(units[0].class_name, "AS565");
+
+        assert!(
+            MinosMaster::parse_embarkation_units(serde_json::json!({
+                "units": [{ "name": "KRI Heli" }]
+            }))
+            .is_err(),
+            "a candidate without an id cannot be attached"
+        );
     }
 
     #[test]
@@ -7099,27 +7966,106 @@ mod window_authoring_tests {
                 { "level": "type", "id_level": 5322, "max_aboard": 4, "would_hold": 5 }
             ]
         });
-        let result = MinosMaster::parse_embarkation_result(&data);
+        let result =
+            MinosMaster::parse_embarkation_result(data).expect("the attach answer decodes");
         assert_eq!(result.units.len(), 1);
         assert_eq!(result.units[0].id, 9335);
         assert_eq!(result.over_capacity.len(), 1);
         assert_eq!(result.over_capacity[0].level, "type");
         assert_eq!(result.over_capacity[0].max_aboard, 4);
         assert_eq!(result.over_capacity[0].would_hold, 5);
+
+        assert!(
+            MinosMaster::parse_embarkation_result(serde_json::json!({
+                "units": [],
+                "over_capacity": [{ "level": "type", "id_level": 5322, "max_aboard": 4 }]
+            }))
+            .is_err(),
+            "a warning without its would-hold count says nothing"
+        );
+        assert!(
+            MinosMaster::parse_embarkation_result(serde_json::json!({
+                "units": [{ "name": "KRI Heli" }]
+            }))
+            .is_err(),
+            "a returned piece without an id cannot be drawn"
+        );
     }
 
     #[test]
-    fn asset_groups_parse_id_name_and_count() {
-        let data = serde_json::json!([
+    fn asset_groups_require_their_id_and_count() {
+        let groups = MinosMaster::parse_asset_groups(serde_json::json!([
             { "id": 2, "name": "Sea", "id_name": "Aset Laut", "hull_count": 88 }
-        ]);
-        // asset_groups returns a Vec directly, not wrapped in an envelope key
-        let groups: Vec<serde_json::Value> = data.as_array().cloned().unwrap_or_default();
+        ]))
+        .expect("the asset groups decode");
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0]["id"], 2);
-        assert_eq!(groups[0]["name"], "Sea");
-        assert_eq!(groups[0]["id_name"], "Aset Laut");
-        assert_eq!(groups[0]["hull_count"], 88);
+        assert_eq!(groups[0].id, 2);
+        assert_eq!(groups[0].name, "Sea");
+        assert_eq!(groups[0].id_name, "Aset Laut");
+        assert_eq!(groups[0].hull_count, 88);
+
+        assert!(
+            MinosMaster::parse_asset_groups(serde_json::json!([
+                { "name": "Sea", "hull_count": 88 }
+            ]))
+            .is_err(),
+            "an asset group without an id cannot be a tab"
+        );
+        assert!(
+            MinosMaster::parse_asset_groups(serde_json::json!([
+                { "id": 2, "name": "Sea" }
+            ]))
+            .is_err(),
+            "a silent zero would count a tab that was never counted"
+        );
+    }
+
+    #[test]
+    fn service_branch_counts_require_their_id_and_count() {
+        let branches = MinosMaster::parse_service_branch_counts(serde_json::json!([
+            { "id": 3, "name": "Navy", "id_name": "TNI AL", "hull_count": 42 }
+        ]))
+        .expect("the branch counts decode");
+        assert_eq!(branches[0].id, 3);
+        assert_eq!(branches[0].hull_count, 42);
+
+        assert!(
+            MinosMaster::parse_service_branch_counts(serde_json::json!([
+                { "id": 3, "name": "Navy" }
+            ]))
+            .is_err(),
+            "a branch without its count is not a tally"
+        );
+    }
+
+    #[test]
+    fn echelon_levels_sort_by_rank_and_require_id_and_rank() {
+        let levels = MinosMaster::parse_echelon_levels(serde_json::json!([
+            { "id": 3, "name": "Gugus", "echelon_rank": 30 },
+            { "id": 1, "name": "Unsur", "echelon_rank": 10 },
+            { "id": 2, "name": "Satuan Tugas", "echelon_rank": 20 }
+        ]))
+        .expect("the echelon vocabulary decodes");
+        assert_eq!(
+            levels.iter().map(|level| level.id).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "rank orders the vocabulary, not the wire order"
+        );
+
+        assert!(
+            MinosMaster::parse_echelon_levels(serde_json::json!([
+                { "name": "Unlevelled", "echelon_rank": 10 }
+            ]))
+            .is_err(),
+            "a level without an id cannot be named by a node"
+        );
+        assert!(
+            MinosMaster::parse_echelon_levels(serde_json::json!([
+                { "id": 1, "name": "Unlevelled" }
+            ]))
+            .is_err(),
+            "a defaulted rank would reorder the tree silently"
+        );
     }
 
     #[test]
@@ -7131,7 +8077,7 @@ mod window_authoring_tests {
             ],
             "over_capacity": []
         });
-        let units = MinosMaster::parse_embarked_units(&data);
+        let units = MinosMaster::parse_embarked_units(data).expect("the contents answer decodes");
         assert_eq!(units.len(), 2);
         assert!(!units[0].is_cleared, "aboard means no orders until cleared");
         assert!(units[1].is_cleared, "a cleared piece may act");
@@ -7142,8 +8088,15 @@ mod window_authoring_tests {
         // A CMS answer carries no clearance — absence reads as aboard,
         // never as permission.
         let bare = serde_json::json!({ "units": [{ "id": 7 }] });
-        let parsed = MinosMaster::parse_embarked_units(&bare);
+        let parsed = MinosMaster::parse_embarked_units(bare).expect("the bare answer decodes");
         assert!(!parsed[0].is_cleared);
+        assert!(
+            MinosMaster::parse_embarked_units(serde_json::json!({
+                "units": [{ "name": "Heli" }]
+            }))
+            .is_err(),
+            "an embarked piece without an id cannot be addressed"
+        );
     }
 
     #[test]
@@ -7163,7 +8116,7 @@ mod window_authoring_tests {
                 "you": { "ready": false, "via": { "kind": "hull", "id": 9683, "name": "KRI A" } }
             }
         });
-        let view = MinosMaster::parse_current_step(&data);
+        let view = MinosMaster::parse_current_step(data).expect("the current-step answer decodes");
         let current = view.current.expect("the step in play is named");
         assert_eq!(current.step.content, "Sail");
         assert_eq!(current.state, "playing");
@@ -7176,7 +8129,8 @@ mod window_authoring_tests {
 
     #[test]
     fn current_step_absent_halves_are_absences_not_empty_steps() {
-        let view = MinosMaster::parse_current_step(&serde_json::json!({}));
+        let view = MinosMaster::parse_current_step(serde_json::json!({}))
+            .expect("an empty answer is two absences");
         assert!(
             view.current.is_none(),
             "between steps is a state, not an error"
@@ -7223,7 +8177,8 @@ mod hierarchy_write_tests {
                 ]
             }
         ]);
-        let nodes: Vec<HierarchyNode> = MinosMaster::parse_hierarchy_forest(&forest);
+        let nodes: Vec<HierarchyNode> =
+            MinosMaster::parse_hierarchy_forest(forest).expect("the forest decodes");
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].id, 41);
         assert_eq!(
@@ -7242,7 +8197,7 @@ mod hierarchy_write_tests {
     /// rather than dropping the node out of the tree.
     #[test]
     fn a_node_without_an_echelon_id_is_kept() {
-        let node = MinosMaster::parse_hierarchy_node(&serde_json::json!({
+        let node = MinosMaster::parse_hierarchy_node(serde_json::json!({
             "id": 9,
             "name": "Unlevelled"
         }))
@@ -7419,7 +8374,7 @@ mod addressing_tests {
                 "detail": "This post has a force under it and nobody appointed to order it."
             }]
         });
-        let address = MinosMaster::parse_addressing(&v);
+        let address = MinosMaster::parse_addressing(v).expect("the addressing answer decodes");
 
         let origin = address.origin.expect("the origin is the post it speaks from");
         assert_eq!((origin.kind.as_str(), origin.id), ("hull", 6));
@@ -7457,20 +8412,868 @@ mod addressing_tests {
             }],
             "blocked": []
         });
-        let address = MinosMaster::parse_addressing(&v);
+        let address = MinosMaster::parse_addressing(v).expect("a direct chain decodes");
         assert!(address.addressees[0].required_cc.is_empty());
         assert!(address.blocked.is_empty());
     }
 
-    /// A refusal answer carries an error envelope rather than this payload,
-    /// so the parse must survive a body that is not the shape at all — the
-    /// ADR-0022 rule that a server answer is data and malformed data is
-    /// missing, never fatal.
+    /// A refusal answer carries an error envelope rather than this payload.
+    /// Once the envelope has succeeded, a body with neither required list is
+    /// not an empty chain; it is a decode failure the surface can report.
     #[test]
-    fn a_body_that_is_not_the_shape_parses_to_an_empty_answer() {
-        let address = MinosMaster::parse_addressing(&serde_json::json!({ "oops": true }));
-        assert!(address.origin.is_none());
-        assert!(address.addressees.is_empty());
-        assert!(address.blocked.is_empty());
+    fn a_body_that_is_not_the_shape_is_refused() {
+        assert!(MinosMaster::parse_addressing(serde_json::json!({ "oops": true })).is_err());
+    }
+}
+
+#[cfg(test)]
+mod typed_wire_tests {
+    use super::{GameReadinessView, MinosMaster};
+
+    #[test]
+    fn the_clock_answer_decodes_with_its_rate_history() {
+        let clock = MinosMaster::parse_clock(serde_json::json!({
+            "state": "running",
+            "actual_start": "2026-11-25T08:00:00+00:00",
+            "assumed_start": "2026-11-25T08:00:00+00:00",
+            "assumed_now": "2026-11-25T08:02:00+00:00",
+            "time_factor": 2.0,
+            "accepting_actions": true,
+            "running": true,
+            "segments": [{
+                "factor": 2.0,
+                "effective_from": "2026-11-25T08:00:00+00:00",
+                "source": "resume"
+            }]
+        }))
+        .expect("the clock answer decodes");
+
+        assert_eq!(clock.time_factor, 2.0);
+        assert!(clock.accepting_actions && clock.running);
+        assert_eq!(clock.segments[0].source, "resume");
+    }
+
+    #[test]
+    fn a_clock_without_its_rate_is_refused() {
+        let missing_rate = serde_json::json!({
+            "state": "running",
+            "accepting_actions": true,
+            "running": true,
+            "segments": []
+        });
+        assert!(MinosMaster::parse_clock(missing_rate).is_err());
+    }
+
+    #[test]
+    fn readiness_decodes_the_servers_verdict() {
+        let readiness = crate::backend::decode::<GameReadinessView>(serde_json::json!({
+            "can_execute": false,
+            "blockers": ["2 participants have not declared themselves ready"],
+            "fast": false
+        }))
+        .expect("the readiness answer decodes");
+
+        assert!(!readiness.can_execute);
+        assert!(readiness.names_readiness());
+        assert!(!readiness.fast);
+    }
+
+    #[test]
+    fn readiness_without_a_verdict_is_refused() {
+        let missing_verdict = serde_json::json!({ "fast": true });
+        assert!(crate::backend::decode::<GameReadinessView>(missing_verdict).is_err());
+    }
+}
+
+#[cfg(test)]
+mod unit_and_placement_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_unit_row_carries_all_three_embarkation_relations() {
+        let units = MinosMaster::parse_units(serde_json::json!([{
+            "id_unit": 13,
+            "unit_name": "KRI Alpha",
+            "hull_number": "355",
+            "unit_class_name": "Sigma",
+            "id_commander": 7,
+            "commander_name": "Budi",
+            "id_hierarchy_node": 3,
+            "id_host": 9,
+            "host_name": "KRI Host",
+            "register_host_id": 10,
+            "register_host_name": "KRI Register Host",
+            "register_contents": [{
+                "id_unit": 21,
+                "unit_name": "KRI Boat",
+                "hull_number": "21",
+                "in_game": true,
+                "id_host": 13,
+                "host_name": "KRI Alpha"
+            }]
+        }]))
+        .expect("the unit rows decode");
+
+        let unit = &units[0];
+        assert_eq!(unit.unit_id, 13);
+        assert_eq!(unit.class_name, "Sigma");
+        assert_eq!(unit.host, Some(9), "where the piece IS");
+        assert_eq!(unit.register_host, Some(10), "where the register says it belongs");
+        assert_eq!(unit.register_contents[0].unit_id, 21);
+        assert!(unit.register_contents[0].in_game);
+    }
+
+    #[test]
+    fn a_unit_without_an_id_is_refused() {
+        let no_id = serde_json::json!([{ "unit_name": "No Id" }]);
+        assert!(MinosMaster::parse_units(no_id).is_err());
+    }
+
+    #[test]
+    fn placements_decode_with_the_servers_gate_counters() {
+        let list = MinosMaster::parse_placements(serde_json::json!({
+            "placements": [{
+                "id_unit": 13,
+                "latitude": -5.92,
+                "longitude": 106.92
+            }],
+            "placed": 1,
+            "unplaced": 2,
+            "ready": false
+        }))
+        .expect("the placement view decodes");
+
+        assert_eq!(list.placed, 1);
+        assert_eq!(list.unplaced, 2);
+        assert!(!list.ready);
+        assert_eq!(list.placements[0].unit_id, 13);
+        assert_eq!(list.placements[0].latitude, -5.92);
+    }
+
+    #[test]
+    fn a_placement_without_coordinates_is_refused() {
+        let no_coordinates = serde_json::json!({
+            "placements": [{ "id_unit": 13 }],
+            "placed": 1,
+            "unplaced": 0,
+            "ready": false
+        });
+        assert!(MinosMaster::parse_placements(no_coordinates).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inbox_wire_tests {
+    use super::{HelperCatalogueWire, InboxMsgWire, MsgDegreeWire};
+
+    fn message(v: serde_json::Value) -> super::InboxMsg {
+        crate::backend::decode::<InboxMsgWire>(v)
+            .expect("the message decodes")
+            .into_message()
+    }
+
+    #[test]
+    fn a_message_carries_its_classification_sender_degree_and_receipts() {
+        let msg = message(serde_json::json!({
+            "id": 44,
+            "id_game": 9,
+            "kind": "telegram",
+            "classification": {
+                "code": "RAHASIA",
+                "label": "Rahasia",
+                "border_color": "#ff0000"
+            },
+            "sender": {
+                "assumed_role": { "id": 7, "name": "OVERLORD" },
+                "author": { "id": 4, "name": "Real Author" }
+            },
+            "broadcast": false,
+            "content": "hold the strait",
+            "id_degree": 2,
+            "degree": { "id": 2, "name": "SEGERA" },
+            "id_reply_to": 41,
+            "assumed_at": "2026-11-25T08:00:00Z",
+            "created_at": "2026-11-25T08:00:01Z",
+            "recipients": [{
+                "id_user": 5,
+                "kind": "to",
+                "read_at": "2026-11-25T08:02:00Z",
+                "deleted": false
+            }]
+        }));
+
+        assert_eq!(msg.id, 44);
+        assert_eq!(msg.game_id, 9);
+        assert_eq!(msg.class_code, "RAHASIA");
+        assert_eq!(msg.sender, "OVERLORD", "the assumed identity wins");
+        assert_eq!(msg.assumed_role_id, Some(7));
+        assert_eq!(msg.author_id, Some(4));
+        assert_eq!(msg.author_name.as_deref(), Some("Real Author"));
+        assert_eq!(msg.degree_name, "SEGERA");
+        assert_eq!(msg.reply_to, Some(41));
+        assert_eq!(msg.recipients[0].user_id, 5);
+        assert!(msg.recipients[0].read_at.is_some());
+    }
+
+    #[test]
+    fn a_message_with_no_visible_sender_is_not_nameless() {
+        let msg = message(serde_json::json!({ "id": 44 }));
+        assert_eq!(msg.sender, "unknown sender");
+        assert_eq!(msg.kind, "");
+        assert_eq!(msg.class_code, "");
+    }
+
+    #[test]
+    fn a_message_or_recipient_without_its_id_is_refused() {
+        assert!(crate::backend::decode::<InboxMsgWire>(serde_json::json!({})).is_err());
+
+        let bad_recipient = serde_json::json!({
+            "id": 44,
+            "recipients": [{ "kind": "to" }]
+        });
+        assert!(crate::backend::decode::<InboxMsgWire>(bad_recipient).is_err());
+    }
+
+    #[test]
+    fn the_degree_catalogue_decodes_from_the_helpers_block() {
+        let helpers = crate::backend::decode::<HelperCatalogueWire>(serde_json::json!({
+            "helpers": {
+                "message_degrees": [
+                    { "id": 1, "name": "BIASA", "id_name": "Biasa" },
+                    { "id": 2, "name": "SEGERA", "id_name": "Segera" }
+                ]
+            }
+        }))
+        .expect("the helpers block decodes");
+
+        let degrees: Vec<_> = helpers
+            .helpers
+            .message_degrees
+            .into_iter()
+            .map(MsgDegreeWire::into_degree)
+            .collect();
+        assert_eq!(degrees.len(), 2);
+        assert_eq!(degrees[1].name, "SEGERA");
+        assert_eq!(degrees[1].label, "Segera");
+    }
+}
+
+#[cfg(test)]
+mod scenario_runtime_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn current_step_carries_the_callers_own_command_and_via() {
+        let view = MinosMaster::parse_current_step(serde_json::json!({
+            "assumed_time": "1990-06-10T12:25:28Z",
+            "current": {
+                "scenario": { "id": 7, "title": "Plot" },
+                "step": {
+                    "id": 9,
+                    "kind": "orders",
+                    "content": "Sail",
+                    "substeps": [{
+                        "id": 11,
+                        "content": "take station",
+                        "via": { "kind": "hull", "id": 13, "name": "KRI Alpha" }
+                    }]
+                },
+                "run": { "state": "playing", "assumed_start": "1990-06-10T12:00:00Z" }
+            }
+        }))
+        .expect("the current-step answer decodes");
+
+        let current = view.current.expect("the step in play");
+        assert_eq!(current.step.id, 9);
+        assert_eq!(current.step.substeps[0].via_id, 13);
+        assert_eq!(current.step.substeps[0].via_name, "KRI Alpha");
+        assert_eq!(current.state, "playing");
+    }
+
+    #[test]
+    fn a_current_step_command_without_via_is_refused() {
+        let bad = serde_json::json!({
+            "current": {
+                "scenario": { "id": 7 },
+                "step": { "id": 9, "substeps": [{ "id": 11, "content": "x" }] },
+                "run": {}
+            }
+        });
+        assert!(MinosMaster::parse_current_step(bad).is_err());
+    }
+
+    #[test]
+    fn step_related_reads_posts_and_personnel() {
+        let related = MinosMaster::parse_step_related(serde_json::json!({
+            "related": [{ "kind": "node", "id": 3, "name": "Gugus" }],
+            "personnel": [{ "id_user": 5, "call_sign": "ALPHA" }]
+        }))
+        .expect("the related list decodes");
+        assert_eq!(related.posts[0].name, "Gugus");
+        assert_eq!(related.personnel[0].user_id, 5);
+    }
+
+    #[test]
+    fn step_readiness_and_run_require_their_verdicts_and_ids() {
+        let readiness = MinosMaster::parse_step_readiness(serde_json::json!({
+            "may_start": true,
+            "reason": "",
+            "related": 1,
+            "required": 1,
+            "ready": 1,
+            "outstanding": 0,
+            "excluded": 0,
+            "personnel": [{ "id_user": 5, "call_sign": "ALPHA", "is_ready": true, "asked": true }]
+        }))
+        .expect("the readiness answer decodes");
+        assert!(readiness.may_start);
+        assert_eq!(readiness.personnel[0].user_id, 5);
+
+        assert!(MinosMaster::parse_step_readiness(serde_json::json!({ "related": 1 })).is_err());
+
+        let run = MinosMaster::parse_step_run(serde_json::json!({
+            "id": 21, "id_scenario": 7, "id_step": 9, "epoch": 2,
+            "state": "playing", "outstanding_at_start": 1
+        }))
+        .expect("the step run decodes");
+        assert_eq!(run.step_id, 9);
+        assert_eq!(run.epoch, 2);
+        assert!(MinosMaster::parse_step_run(serde_json::json!({ "state": "playing" })).is_err());
+    }
+
+    #[test]
+    fn a_rewind_carries_the_attempts_it_erased() {
+        let rewind = MinosMaster::parse_step_rewind(serde_json::json!({
+            "step": 9, "run": 21, "abandoned_attempt": 2, "attempt": 3,
+            "erased_orders": 4, "erased_reports": 1, "erased_telegrams": 2,
+            "erased_judgements": 0, "erased_steps": 1
+        }))
+        .expect("the rewind answer decodes");
+        assert_eq!(rewind.step_id, 9);
+        assert_eq!(rewind.run_id, 21);
+        assert_eq!(rewind.erased_orders, 4);
+    }
+}
+
+#[cfg(test)]
+mod seat_identity_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_role_row_without_an_id_is_refused() {
+        let bad = serde_json::json!([{ "name": "Commando", "id_name": "Kommando" }]);
+        let err = MinosMaster::parse_game_roles(bad).expect_err("a role needs its id");
+        assert!(
+            err.to_string().contains("id"),
+            "the failure names the missing id: {err}"
+        );
+    }
+
+    #[test]
+    fn role_books_read_bare_and_wrapped_and_refuse_an_unknown_wrapper() {
+        let bare = MinosMaster::parse_game_roles(serde_json::json!([
+            { "id": 11, "name": "Commando", "id_name": "Kommando" },
+            { "id": 14, "name": "Referee", "id_name": "Wasit", "is_judge_side": true }
+        ]))
+        .expect("the bare book decodes");
+        assert_eq!(bare.len(), 2);
+        assert_eq!(bare[0].judge, None, "absence is not exercise-side");
+        assert_eq!(bare[1].judge, Some(true));
+
+        let wrapped = MinosMaster::parse_game_roles(serde_json::json!({
+            "game_roles": [{ "id": 11, "name": "Commando" }]
+        }))
+        .expect("the wrapped book decodes");
+        assert_eq!(wrapped[0].id, 11);
+
+        let data = MinosMaster::parse_game_roles(serde_json::json!({
+            "data": [{ "id": 12 }]
+        }))
+        .expect("the data wrapper decodes");
+        assert_eq!(data[0].id, 12);
+
+        assert!(
+            MinosMaster::parse_game_roles(serde_json::json!({ "roles": [] })).is_err(),
+            "an object that names no known list is not an empty vocabulary"
+        );
+    }
+
+    #[test]
+    fn a_join_answer_requires_its_game_and_participant() {
+        let full = MinosMaster::parse_join(serde_json::json!({
+            "game": { "id": 3, "name": "Batu Malang", "state": "planning" },
+            "participant": {
+                "id_user": 6,
+                "user_name": "Budi",
+                "callsign": "BRAVO-1",
+                "id_game_role": 11,
+                "role_name": "Commando",
+                "is_judge_side": false,
+                "is_ready": true
+            },
+            "commanded_units": [{ "id_unit": 13, "unit_name": "KRI Alpha" }]
+        }))
+        .expect("the join answer decodes");
+        assert_eq!(full.game_id, 3);
+        assert_eq!(full.user_id, 6);
+        assert_eq!(full.call_sign, "BRAVO-1", "the alternate spelling reads");
+        assert_eq!(full.role_id, 11);
+        assert_eq!(full.commanded_units[0].unit_id, 13);
+
+        assert!(
+            MinosMaster::parse_join(serde_json::json!({
+                "participant": { "id_user": 6, "id_game_role": 11 }
+            }))
+            .is_err(),
+            "a join without a game is not a room"
+        );
+        assert!(
+            MinosMaster::parse_join(serde_json::json!({
+                "game": { "id": 3 },
+                "participant": { "id_game_role": 11 }
+            }))
+            .is_err(),
+            "a join without the participant id is not a seat"
+        );
+        assert!(
+            MinosMaster::parse_join(serde_json::json!({
+                "game": { "id": 3 },
+                "participant": { "id_user": 6 }
+            }))
+            .is_err(),
+            "a seat without its role id cannot be resolved"
+        );
+
+        let bare = MinosMaster::parse_join(serde_json::json!({
+            "game": { "id": 3 },
+            "participant": { "id_user": 6, "id_game_role": 11 }
+        }))
+        .expect("display fields may be absent");
+        assert!(bare.commanded_units.is_empty());
+        assert!(!bare.ready);
+    }
+}
+
+#[cfg(test)]
+mod tree_history_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_hierarchy_forest_keeps_nesting_and_optional_commanders() {
+        let nodes = MinosMaster::parse_hierarchy_forest(serde_json::json!([
+            {
+                "id": 1,
+                "name": "Root",
+                "echelon_rank": 1,
+                "id_commander": 6,
+                "children": [
+                    { "id": 2, "name": "Child", "parent_id": 1 }
+                ]
+            }
+        ]))
+        .expect("the forest decodes");
+        assert_eq!(nodes[0].id, 1);
+        assert_eq!(nodes[0].commander_id, Some(6));
+        assert_eq!(nodes[0].unit_hierarchy_id, None);
+        assert_eq!(nodes[0].children[0].id, 2);
+        assert_eq!(nodes[0].children[0].parent_id, Some(1));
+    }
+
+    #[test]
+    fn a_hierarchy_node_without_an_id_is_refused_at_any_depth() {
+        assert!(
+            MinosMaster::parse_hierarchy_forest(serde_json::json!([
+                { "name": "No Id" }
+            ]))
+            .is_err(),
+            "a root without an id cannot be addressed"
+        );
+        assert!(
+            MinosMaster::parse_hierarchy_forest(serde_json::json!([
+                { "id": 1, "children": [{ "name": "No Id" }] }
+            ]))
+            .is_err(),
+            "a dropped child would silently change the tree's shape"
+        );
+        assert!(
+            MinosMaster::parse_hierarchy_forest(serde_json::json!({ "nodes": [] })).is_err(),
+            "the answer is a bare forest, not a wrapper"
+        );
+    }
+
+    #[test]
+    fn commander_history_requires_the_person_and_agrees_on_the_hull() {
+        let rows = MinosMaster::parse_commander_history(
+            serde_json::json!([
+                {
+                    "id_unit": 13,
+                    "id_user": 6,
+                    "user_name": "Budi",
+                    "from_at": "2026-01-01T00:00:00Z",
+                    "to_at": null,
+                    "note": ""
+                }
+            ]),
+            13,
+        )
+        .expect("the history decodes");
+        assert_eq!(rows[0].unit_id, 13);
+        assert_eq!(rows[0].user_id, 6);
+        assert_eq!(rows[0].to_at, None, "the current commander has no end");
+
+        let bare = MinosMaster::parse_commander_history(serde_json::json!([{ "id_user": 7 }]), 13)
+            .expect("the route already names the hull");
+        assert_eq!(bare[0].unit_id, 13);
+
+        assert!(
+            MinosMaster::parse_commander_history(serde_json::json!([{ "user_name": "No Id" }]), 13)
+                .is_err(),
+            "a history row without the person cannot be drawn"
+        );
+        assert!(
+            MinosMaster::parse_commander_history(
+                serde_json::json!([{ "id_unit": 12, "id_user": 6 }]),
+                13
+            )
+            .is_err(),
+            "a history for another hull is not this hull's history"
+        );
+        assert!(
+            MinosMaster::parse_commander_history(serde_json::json!({}), 13).is_err(),
+            "the answer is a bare list"
+        );
+    }
+}
+
+#[cfg(test)]
+mod closure_assessment_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_review_answer_requires_its_subject_and_author() {
+        let review = MinosMaster::parse_review(serde_json::json!({
+            "id": 7229,
+            "personnel": { "id": 252, "name": "Budi" },
+            "author": { "id": 4451, "name": "Juri" },
+            "body": "held the line",
+            "revised": true,
+            "created_at": "1991-05-08T05:40:01.504Z",
+            "updated_at": "1957-10-30T08:47:23.536Z"
+        }))
+        .expect("the review decodes");
+        assert_eq!(review.id, 7229);
+        assert_eq!(review.personnel_id, 252);
+        assert_eq!(review.author_id, 4451);
+        assert!(review.revised);
+
+        assert!(
+            MinosMaster::parse_review(serde_json::json!({
+                "id": 7229,
+                "author": { "id": 4451 }
+            }))
+            .is_err(),
+            "a review without its subject cannot be filed against anybody"
+        );
+        assert!(
+            MinosMaster::parse_review(serde_json::json!({
+                "id": 7229,
+                "personnel": { "id": 252 }
+            }))
+            .is_err(),
+            "a review without its author has no one to revise it"
+        );
+        assert!(
+            MinosMaster::parse_review(serde_json::json!({
+                "personnel": { "id": 252 },
+                "author": { "id": 4451 }
+            }))
+            .is_err(),
+            "a review without its id cannot be addressed"
+        );
+
+        let rows = MinosMaster::parse_reviews(serde_json::json!([
+            {
+                "id": 1,
+                "personnel": { "id": 2 },
+                "author": { "id": 3 }
+            },
+            {
+                "id": 4,
+                "personnel": { "id": 5 },
+                "author": { "id": 6 },
+                "revised": true
+            }
+        ]))
+        .expect("the review list decodes");
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].revised);
+        assert!(rows[1].revised);
+        assert!(
+            MinosMaster::parse_reviews(serde_json::json!([
+                { "id": 1, "personnel": { "id": 2 } }
+            ]))
+            .is_err(),
+            "a listed review without its author drops out silently"
+        );
+    }
+
+    #[test]
+    fn judgements_require_their_people_and_keep_an_optional_citation() {
+        let rows = MinosMaster::parse_judgements(serde_json::json!([
+            {
+                "id": 145,
+                "personnel": { "id": 247, "name": "Budi" },
+                "judge": { "id": 4834, "name": "Juri" },
+                "assumed_at": "1953-11-01T07:25:36.610Z",
+                "score": "decisive",
+                "created_at": "1989-02-07T22:50:31.793Z",
+                "action": { "unit_name": "KRI Alpha" }
+            },
+            {
+                "id": 146,
+                "personnel": { "id": 248 },
+                "judge": { "id": 4834 },
+                "score": "held"
+            }
+        ]))
+        .expect("the judgement list decodes");
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cited_unit.as_deref(), Some("KRI Alpha"));
+        assert_eq!(rows[1].cited_unit, None, "no action is no citation");
+        assert_eq!(rows[1].judge_id, 4834);
+
+        let single = MinosMaster::parse_judgement(serde_json::json!({
+            "id": 147,
+            "personnel": { "id": 249 },
+            "judge": { "id": 4835 },
+            "score": "sound"
+        }))
+        .expect("a just-recorded judgement decodes");
+        assert_eq!(single.id, 147);
+        assert_eq!(single.personnel_id, 249);
+
+        assert!(
+            MinosMaster::parse_judgement(serde_json::json!({
+                "id": 147,
+                "personnel": { "id": 249 }
+            }))
+            .is_err(),
+            "a judgement without its judge has no authority"
+        );
+        assert!(
+            MinosMaster::parse_judgements(serde_json::json!([
+                { "id": 147, "personnel": { "name": "No id" }, "judge": { "id": 1 } }
+            ]))
+            .is_err(),
+            "a subject without an id cannot be scored"
+        );
+        assert!(
+            MinosMaster::parse_judgements(serde_json::json!({})).is_err(),
+            "the list answer is a bare array"
+        );
+    }
+}
+
+#[cfg(test)]
+mod paged_list_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_non_array_list_answer_is_an_error_not_an_empty_list() {
+        let server = tiny_http::Server::http("127.0.0.1:18124").expect("bind test port");
+        std::thread::spawn(move || {
+            let rq = server.recv().expect("one request");
+            let _ = rq.respond(tiny_http::Response::from_string(
+                r#"{"status_code":200,"message":"Successfull","data":{"games":[]}}"#,
+            ));
+        });
+        let master = MinosMaster::new("http://127.0.0.1:18124/api/v1").expect("client builds");
+        assert!(
+            master.games_list("AT").is_err(),
+            "a wrapped list is not a game list"
+        );
+    }
+}
+
+#[cfg(test)]
+mod timeline_page_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn a_timeline_page_carries_its_events_and_cursor() {
+        let page = MinosMaster::parse_timeline_page(
+            serde_json::json!([
+                {
+                    "id": "message:2",
+                    "type": "message",
+                    "assumed_at": "1970-11-14T03:20:16.154Z",
+                    "data": { "kind": "telegram" }
+                },
+                {
+                    "id": "clock:1",
+                    "type": "clock",
+                    "assumed_at": "1970-11-14T03:25:00Z"
+                }
+            ]),
+            serde_json::json!({ "has_more": true, "count": 2, "next_cursor": "abc" }),
+        )
+        .expect("the timeline page decodes");
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].id, "message:2");
+        assert_eq!(page.events[0].data["kind"], "telegram");
+        assert_eq!(
+            page.events[1].data,
+            serde_json::Value::Null,
+            "an absent payload reads as no payload"
+        );
+        assert!(page.has_more);
+        assert_eq!(page.next_cursor.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn a_timeline_event_needs_its_identity_kind_and_instant() {
+        let meta = serde_json::json!({ "has_more": false });
+        assert!(
+            MinosMaster::parse_timeline_page(
+                serde_json::json!([
+                    { "type": "message", "assumed_at": "1970-11-14T03:20:16.154Z" }
+                ]),
+                meta.clone()
+            )
+            .is_err(),
+            "an event without its id cannot be addressed"
+        );
+        assert!(
+            MinosMaster::parse_timeline_page(
+                serde_json::json!([
+                    { "id": "message:2", "assumed_at": "1970-11-14T03:20:16.154Z" }
+                ]),
+                meta.clone()
+            )
+            .is_err(),
+            "an event without its kind cannot be rendered"
+        );
+        assert!(
+            MinosMaster::parse_timeline_page(
+                serde_json::json!([{ "id": "message:2", "type": "message" }]),
+                meta.clone()
+            )
+            .is_err(),
+            "an event without its instant has no place on the clock"
+        );
+        assert!(
+            MinosMaster::parse_timeline_page(serde_json::json!({ "events": [] }), meta).is_err(),
+            "the page body is a bare array, not a wrapper"
+        );
+    }
+
+    #[test]
+    fn a_more_page_must_name_its_cursor() {
+        let last = MinosMaster::parse_timeline_page(
+            serde_json::json!([]),
+            serde_json::json!({ "has_more": false }),
+        )
+        .expect("the last page needs no cursor");
+        assert!(!last.has_more);
+        assert_eq!(last.next_cursor, None);
+
+        assert!(
+            MinosMaster::parse_timeline_page(
+                serde_json::json!([]),
+                serde_json::json!({ "has_more": true })
+            )
+            .is_err(),
+            "more events without a cursor cannot be fetched"
+        );
+        assert!(
+            MinosMaster::parse_timeline_page(
+                serde_json::json!([]),
+                serde_json::json!({ "next_cursor": "abc" })
+            )
+            .is_err(),
+            "a missing has_more would silently end pagination"
+        );
+    }
+}
+
+#[cfg(test)]
+mod scenario_role_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn scenario_roles_require_their_id_and_name() {
+        let roles = MinosMaster::parse_scenario_roles(serde_json::json!([
+            { "id": 2, "name": "Panglima" },
+            { "id": 3, "name": "Perwira Operasi" }
+        ]))
+        .expect("the role list decodes");
+        assert_eq!(roles.len(), 2);
+        assert_eq!(roles[0].id, 2);
+        assert_eq!(roles[1].name, "Perwira Operasi");
+
+        assert!(
+            MinosMaster::parse_scenario_roles(serde_json::json!([
+                { "name": "No Id" }
+            ]))
+            .is_err(),
+            "a role without an id cannot be sent as"
+        );
+        assert!(
+            MinosMaster::parse_scenario_roles(serde_json::json!([
+                { "id": 2 }
+            ]))
+            .is_err(),
+            "a role without a name cannot be chosen"
+        );
+        assert!(
+            MinosMaster::parse_scenario_roles(serde_json::json!({ "roles": [] })).is_err(),
+            "the list answer is a bare array"
+        );
+    }
+
+    #[test]
+    fn a_created_role_requires_its_identity() {
+        let role = MinosMaster::parse_scenario_role(serde_json::json!({
+            "id": 4,
+            "name": "Hukum"
+        }))
+        .expect("the created role decodes");
+        assert_eq!(role.id, 4);
+        assert_eq!(role.name, "Hukum");
+
+        assert!(
+            MinosMaster::parse_scenario_role(serde_json::json!({ "name": "No Id" })).is_err(),
+            "a created role without an id cannot be used"
+        );
+        assert!(
+            MinosMaster::parse_scenario_role(serde_json::json!({ "id": 4 })).is_err(),
+            "a created role without a name cannot be shown"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_identity_tests {
+    use super::MinosMaster;
+
+    #[test]
+    fn me_requires_its_account_id() {
+        let (id, name) = MinosMaster::parse_me(serde_json::json!({
+            "id": 6,
+            "name": "Budi Santoso"
+        }))
+        .expect("the caller's identity decodes");
+        assert_eq!(id, 6);
+        assert_eq!(name, "Budi Santoso");
+
+        let (id, name) = MinosMaster::parse_me(serde_json::json!({ "id": 7 }))
+            .expect("the display name may be absent");
+        assert_eq!(id, 7);
+        assert!(name.is_empty());
+
+        assert!(
+            MinosMaster::parse_me(serde_json::json!({ "name": "No Id" })).is_err(),
+            "a caller without an id cannot be seated"
+        );
     }
 }

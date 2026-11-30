@@ -215,7 +215,12 @@ and pictures, not cartography). Recorded as a follow-up.
   driven through USE; and a trace dragged and sized by hand (the seed opens
   the state, it does not perform the gesture). All three are owed a drive.
 
-Two tests in this tree fail and are untouched by this change:
+Two tests in this tree failed and were untouched by this change:
 `map_render::tests::quad_bow_follows_the_compass` (a float tolerance) and
 `sim::tests::order_move_applies_then_higher_overrides_loudly` (sim authority
 ordering).
+
+**2026-11-25:** both are fixed. The compass test compared bearings across the
+0/360 wrap, and the sim test asserted literal ranks instead of
+`Authority`'s values. The library and binary suites are green and CI runs
+them on every pull request.

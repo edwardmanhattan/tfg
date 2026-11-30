@@ -208,9 +208,9 @@ fn main() {
         ground_dirs.insert(record.slug.clone(), dir.clone());
     }
 
-    // The REAL map thread: the same spawn the egui console uses (U6). It
-    // carries raw RGBA; the swizzle to BGRA happens on this side of the
-    // handoff, which is the whole point of the seam.
+    // The REAL map thread, shared with the command center. It carries raw
+    // RGBA; the swizzle to BGRA happens on this side of the handoff, which is
+    // the whole point of the seam.
     let (req_tx, resp_rx, _handle) =
         tfg::shell_threads::spawn_map_thread(tfg::shell_threads::MapConfig {
             center: tfg::map_geometry::MAP_CENTER,
@@ -969,10 +969,10 @@ fn main() {
                             center,
                             zoom,
                             size,
-                            // A gesture step: spend GESTURE_PUMP, not the
-                            // jump budget. The view updates at motion speed
-                            // and the tiles catch up on the following
-                            // frames.
+                            // A gesture step: one render, no pump sleep —
+                            // the picture is asked for as fast as the
+                            // thread answers it, and the tiles catch up on
+                            // the following frames.
                             tfg::map_geometry::GESTURE_PUMP,
                         ));
                     }
